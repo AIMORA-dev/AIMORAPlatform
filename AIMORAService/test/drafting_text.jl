@@ -28,6 +28,7 @@ using Test
         content = "Original engineering paragraph\nSecond line"
         drawn = edit("draw.text", String[], [[0.0, 0.0]]; attributes = Dict("text" => content))
         owner = only(drawn["changed_owner_ids"])
+        @test only(drawn["drawing_scene"]["items"])["editable_text"] === true
         save() = AIMORAService.dispatch_request!(state, "save", "project.save",
             Dict("project_id" => project_id, "base_revision" => revision[]))
         save()
@@ -68,6 +69,9 @@ using Test
         @test only(unwrapped["drawing_scene"]["items"])["paragraph_width"] == 0
         dimension = edit("draw.dimension", String[], [[0.0, 0.0], [3.0, 0.0], [1.0, 2.0]])
         dimension_owner = only(dimension["changed_owner_ids"])
+        dimension_label = only(item for item in dimension["drawing_scene"]["items"]
+            if item["owner_id"] == dimension_owner && item["kind"] == "text")
+        @test !haskey(dimension_label, "editable_text")
         save()
         published = open_project(path).value.project
         published_bytes = read(path)
@@ -349,6 +353,7 @@ end
                     "font_bold" => true),
             )).result
         styled_item = only(styled["drawing_scene"]["items"])
+        @test !haskey(styled_item, "editable_text")
         @test styled_item["font_family"] == "Noto Sans"
         @test styled_item["font_point_size"] == 12.5
         @test styled_item["font_bold"] === true
@@ -390,6 +395,7 @@ end
                 "attributes" => Dict{String,Any}(),
             )).result
         @test only(detached["drawing_scene"]["items"])["text"] == "Bus A - 11 kV"
+        @test only(detached["drawing_scene"]["items"])["editable_text"] === true
         revision[] = detached["revision"]
         save_project()
         detached_project = AIMORAProject.open_project(path).value.project

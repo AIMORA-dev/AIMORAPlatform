@@ -199,6 +199,9 @@ function _drafting_scene(project, view_id, limits)
                 throw(ServiceError("RESOURCE_TOO_LARGE", "The circle exceeds the drawing display range."))
         end
         isnothing(text) || (item["text"] = text)
+        if kind == "text" && record isa AIMORAProject.DrawingLabel && isnothing(record.bound_owner)
+            item["editable_text"] = true
+        end
         isnothing(member_id) || (item["member_id"] = member_id)
         if !isnothing(record.style)
             style = get(styles, record.style, nothing)
