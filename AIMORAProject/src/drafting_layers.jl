@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 export plan_drafting_layer_creation, plan_drafting_layer_update, plan_drafting_layer_assignment
+export plan_drafting_layer_deletion
+
+function plan_drafting_layer_deletion(project::CanonicalProject, action::ProjectId,
+    view_id::ProjectId, layer_id::ProjectId)
+    original = _require_drawing_layer(project, view_id, layer_id)
+    count(layer -> layer.document == original.document, project.drawings.layers) > 1 ||
+        _semantic_fail(:last_drawing_layer, "A drawing document must retain at least one layer.")
+    return plan_drafting_edit(project, action; removals = [layer_id], allow_layer_changes = true)
+end
 
 function _require_drawing_layer(project, view_id::ProjectId, layer_id::ProjectId)
     view = drawing_record(project.drawings, view_id)
@@ -37,20 +46,26 @@ end
 
 function plan_drafting_layer_assignment(project::CanonicalProject, action::ProjectId, view_id::ProjectId,
     selection::AbstractVector{ProjectId}, layer_id::ProjectId)
-    _require_drawing_layer(project, view_id, layer_id)
+    layer = _require_drawing_layer(project, view_id, layer_id)
     0 < length(selection) <= 100_000 && length(unique(selection)) == length(selection) ||
         _semantic_fail(:invalid_drafting_selection, "Choose one to 100000 distinct drafting objects.")
     replacements = CanonicalDrawingRecord[]
     for id in selection
         record = _require_drafting_record(drawing_record(project.drawings, id))
         container = record isa DrawingEntity ? record.container : record.view
-        container == view_id || _semantic_fail(:cross_view_layer_assignment, "Assign objects in the active view only.")
+        if container != view_id
+            (record isa DrawingEntity || record isa DrawingLabel) ||
+                _semantic_fail(:cross_view_layer_assignment, "Assign objects in the active drawing document only.")
+            block = drawing_record(project.drawings, container)
+            block isa DrawingBlockDefinition && block.document == layer.document ||
+                _semantic_fail(:cross_view_layer_assignment, "Block contents must belong to the active drawing document.")
+        end
         record.layer == layer_id && continue
         replacement = if record isa DrawingEntity
-            DrawingEntity(record.identity, record.container, layer_id, record.kind, record.points,
+            DrawingEntity(record.identity, record.container, layer_id, record.kind, collect(record.points),
                 record.provenance; style = record.style, block_definition = record.block_definition)
         elseif record isa DrawingRoute
-            DrawingRoute(record.identity, record.view, layer_id, record.points, record.provenance; style = record.style)
+            DrawingRoute(record.identity, record.view, layer_id, collect(record.points), record.provenance; style = record.style)
         else
             DrawingLabel(record.identity, record.view, layer_id, record.anchor, record.text,
                 record.provenance; style = record.style)

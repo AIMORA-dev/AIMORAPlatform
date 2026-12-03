@@ -46,7 +46,7 @@ Base.hash(value::ExactDecimal, seed::UInt) =
 
 function Base.string(value::ExactDecimal)
     prefix = value.negative_zero ? "-" : ""
-    return string(prefix, value.coefficient, 'e', value.exponent)
+    return string(prefix, string(value.coefficient), "e", string(value.exponent))
 end
 
 """Parse one finite JSON-style decimal without binary floating-point conversion."""

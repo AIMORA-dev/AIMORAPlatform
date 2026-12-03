@@ -30,7 +30,7 @@ using Test
     project = replay_commands(empty_project, seeded.commands)
     original_hash = project_resolved_hash(project)
     selection = [first_id, second_id]
-    replacement = "Feeder \u03a9"
+    replacement = "Feeder \u03a9\nSecond paragraph\n\nFinal paragraph"
     plan = plan_drafting_text_replacement(project, ProjectId("action.replace.text"), selection, replacement)
     updated = replay_commands(project, plan.commands)
     @test length(plan.commands) == 2
@@ -52,7 +52,7 @@ using Test
         @test_throws SemanticValidationError plan_drafting_text_replacement(project,
             ProjectId("action.invalid.text.selection"), invalid_selection, replacement)
     end
-    for invalid in ("", "  ", "one\ntwo", "one\rtwo", "bad\0text", repeat("a", 65537))
+    for invalid in ("", "  ", "one\rtwo", "bad\0text", repeat("a", 65537))
         @test_throws SemanticValidationError plan_drafting_text_replacement(project,
             ProjectId("action.invalid.text.value"), selection, invalid)
     end

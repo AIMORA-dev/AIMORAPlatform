@@ -2,6 +2,7 @@ using Test
 using AIMORALayout
 using AIMORAProject
 using Dates
+using UUIDs
 
 identity(value) = ObjectIdentity(ProjectId(value))
 coordinate(x, y) = DrawingCoordinate(ExactDecimal(x, 0), ExactDecimal(y, 0))
@@ -26,8 +27,8 @@ function layout_fixture()
             provenance,
         ),
         SemanticPort(
-            identity("bus.port"),
-            ProjectId("bus"),
+            identity("source.feeder.port"),
+            ProjectId("source"),
             domain,
             PortBidirectional,
             [carrier],
@@ -44,7 +45,7 @@ function layout_fixture()
         ),
         PhysicalConnection(
             identity("connection.bus-feeder"),
-            ProjectId("bus.port"),
+            ProjectId("source.feeder.port"),
             ProjectId("feeder"),
             [CarrierMapping(carrier, carrier)],
             provenance,
@@ -133,18 +134,28 @@ function layout_fixture()
         DateTime(2026, 1, 1),
         provenance,
     )
+    schema = SemanticSchemaIdentity(UUID("e14932fb-46da-4f9e-b240-d6d5d62d8fc7"),
+        NamespaceId("layout-test"), ProjectId("layout-owner"), v"1.0.0")
+    records = CanonicalRecord[
+        CanonicalRecord(identity("source"), schema, [CanonicalField("role", "source")], provenance),
+        CanonicalRecord(identity(semantic_view.value), schema, [CanonicalField("role", "view")], provenance),
+    ]
     base_project = unsafe_project(
         metadata,
-        SemanticSchemaRegistry(),
+        SemanticSchemaRegistry([NamespaceRegistration(NamespaceId("layout-test"),
+            UUID("d351ee55-573f-4e17-8c62-310190ee7822"), licence, provenance),
+            NamespaceRegistration(NamespaceId("aimora"),
+                UUID("bc4f1a46-10d5-4dc6-9cbd-bbd33572fb70"), licence, provenance)],
+            [SemanticSchema(schema, [SchemaField("role", SchemaString; required = true)], provenance)]),
         UnitRegistry(),
-        CanonicalRecord[],
+        records,
         graphs,
     )
     project = unsafe_project(
         base_project.metadata,
         base_project.registry,
         base_project.units,
-        CanonicalRecord[],
+        records,
         base_project.graphs,
         base_project.asset_library,
         base_project.hierarchy,
@@ -245,3 +256,10 @@ end
     @test preserved.position == feeder.position
     @test result.physics_hash_before == result.physics_hash_after
 end
+include("schematic_generation.jl")
+include("schematic_representation_diagnostics.jl")
+include("schematic_route_coverage.jl")
+include("terminal_anchor_routing.jl")
+include("registered_anchor_persistence.jl")
+include("schematic_symbol_selection.jl")
+include("symbol_projection_metrics.jl")

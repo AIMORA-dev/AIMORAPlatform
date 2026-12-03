@@ -5,13 +5,20 @@ version = "0.1.0"
 authors = ["Ahmed Elkholy <ahmed_elkholy@f-eng.tanta.edu.eg>"]
 
 [deps]
+AIMORACatalogs = "2b6c9f6e-dc5c-4462-b175-cd3ce62f4f80"
 AIMORAProject = "6e87310f-3ba6-4e69-9b4a-8a1fcbcc0c12"
+AIMORASymbols = "b4a8e1d7-5c92-4a31-9f60-2d8c7e3a1b54"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 
 [sources]
+AIMORACatalogs = {path = "../../AIMORAResources/AIMORACatalogs"}
 AIMORAProject = {path = "../AIMORAProject"}
+AIMORASymbols = {path = "../AIMORASymbols"}
 
 [compat]
+AIMORACatalogs = "0.1"
 AIMORAProject = "1"
+AIMORASymbols = "1"
 julia = "1.10"
 
 [extras]

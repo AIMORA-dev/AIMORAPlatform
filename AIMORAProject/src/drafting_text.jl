@@ -9,8 +9,8 @@ function plan_drafting_text_replacement(project::CanonicalProject, action::Proje
     length(unique(selection)) == length(selection) || _semantic_fail(
         :duplicate_drafting_owner, "Text editing cannot contain duplicate labels.")
     !isempty(strip(text)) && ncodeunits(text) <= 65536 &&
-        !any(character -> character in ('\n', '\r', '\0'), text) || _semantic_fail(
-            :invalid_drafting_text, "Provide one nonempty line of at most 65536 UTF-8 bytes.")
+        !any(character -> character in ('\r', '\0'), text) || _semantic_fail(
+            :invalid_drafting_text, "Provide nonempty text of at most 65536 UTF-8 bytes using LF line breaks.")
     replacements = CanonicalDrawingRecord[]
     view = nothing
     for id in selection

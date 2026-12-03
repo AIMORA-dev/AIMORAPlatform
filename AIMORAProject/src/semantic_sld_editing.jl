@@ -171,12 +171,101 @@ plan_projection_edit(
     replacement::DrawingProjection,
 ) = _plan_drawing_replacement(project, action, "projection", replacement)
 
+"""Translate one existing equipment projection using exact view coordinates only."""
+function plan_projection_edit(project::CanonicalProject, action::ProjectId,
+    projection::DrawingProjection, start::DrawingCoordinate, destination::DrawingCoordinate)
+    start == destination && _semantic_fail(:noop_projection_edit,
+        "projection movement requires a changed destination")
+    delta = DrawingCoordinate(
+        _drafting_coordinate_sum(destination.x, ExactDecimal(-start.x.coefficient, start.x.exponent)),
+        _drafting_coordinate_sum(destination.y, ExactDecimal(-start.y.coefficient, start.y.exponent)),
+    )
+    replacement = DrawingProjection(projection.identity, projection.view,
+        projection.semantic_projection, projection.layer,
+        translate_drawing_coordinate(projection.position, delta), projection.rotation_degrees,
+        projection.scale, projection.provenance)
+    return plan_projection_edit(project, action, replacement)
+end
+
 """Plan a view-only conductor-handle edit without changing its bound connection."""
 plan_conductor_route_edit(
     project::CanonicalProject,
     action::ProjectId,
     replacement::DrawingRoute,
 ) = _plan_drawing_replacement(project, action, "route", replacement)
+
+export plan_conductor_route_grip
+
+"""Validate a route-shape replacement without detaching terminals or changing bindings."""
+function _plan_conductor_route_shape(project::CanonicalProject, action::ProjectId,
+    replacement::DrawingRoute)
+    original = drawing_record(project.drawings, replacement.identity.id)
+    original isa DrawingRoute && !isnothing(original.semantic_connection) ||
+        _semantic_fail(:unsupported_conductor_route, "Choose an existing model-bound connection route.")
+    original.identity == replacement.identity && original.view == replacement.view &&
+        original.layer == replacement.layer && original.style == replacement.style &&
+        original.provenance == replacement.provenance &&
+        original.semantic_connection == replacement.semantic_connection ||
+        _semantic_fail(:conductor_route_binding_change,
+            "Route-shape editing must preserve identity, view, layer, style and connection ownership.")
+    first(original.points) == first(replacement.points) &&
+        last(original.points) == last(replacement.points) ||
+        _semantic_fail(:conductor_route_terminal_move,
+            "Connection endpoints are attached to terminals; edit intermediate route bends instead.")
+    original.points != replacement.points ||
+        _semantic_fail(:unchanged_conductor_route, "Choose a changed route shape.")
+    all(index -> replacement.points[index] != replacement.points[index + 1],
+        1:(length(replacement.points) - 1)) ||
+        _semantic_fail(:degenerate_conductor_route, "Adjacent route vertices must remain distinct.")
+    plan = plan_conductor_route_edit(project, action, replacement)
+    edited = replay_commands(project, collect(plan.commands))
+    project_physics_hash(edited) == project_physics_hash(project) ||
+        _semantic_fail(:conductor_route_physics_change, "Route editing cannot change the physical model.")
+    return plan
+end
+
+"""Edit one connection bend with exact coordinates, preserving attached endpoints."""
+function plan_conductor_route_grip(project::CanonicalProject, action::ProjectId,
+    view::ProjectId, owner::ProjectId, operation::Symbol, index::Int,
+    destination::DrawingCoordinate, origin::Union{Nothing,DrawingCoordinate} = nothing;
+    merge_adjacent::Bool = false)
+    route = drawing_record(project.drawings, owner)
+    route isa DrawingRoute && !isnothing(route.semantic_connection) && route.view == view ||
+        _semantic_fail(:unsupported_conductor_route, "Choose a model-bound route in the active view.")
+    points = collect(route.points)
+    if operation == :insert
+        1 <= index < length(points) ||
+            _semantic_fail(:invalid_route_segment, "Choose an existing route segment.")
+        insert!(points, index + 1, destination)
+    elseif operation == :segment
+        1 < index && index + 1 < length(points) ||
+            _semantic_fail(:conductor_route_terminal_move,
+                "Move an interior segment; terminal-attached segments cannot detach their endpoints.")
+        isnothing(origin) && _semantic_fail(:missing_route_origin, "Segment movement requires its original position.")
+        delta = DrawingCoordinate(
+            _drafting_coordinate_sum(destination.x, ExactDecimal(-origin.x.coefficient, origin.x.exponent)),
+            _drafting_coordinate_sum(destination.y, ExactDecimal(-origin.y.coefficient, origin.y.exponent)))
+        points[index] = _translated_drafting_point(points[index], delta)
+        points[index + 1] = _translated_drafting_point(points[index + 1], delta)
+    elseif operation in (:move, :remove)
+        1 < index < length(points) ||
+            _semantic_fail(:conductor_route_terminal_move,
+                "Connection endpoints are attached to terminals; edit intermediate route bends instead.")
+        if operation == :move
+            points[index] = destination
+        else
+            deleteat!(points, index)
+        end
+    else
+        _semantic_fail(:unsupported_route_grip, "Choose bend movement, insertion or removal.")
+    end
+    if merge_adjacent && operation == :move
+        points = _merged_path_vertices(points, first(route.points) == last(route.points))
+    end
+    replacement = DrawingRoute(route.identity, route.view, route.layer, points,
+        route.provenance; semantic_connection = route.semantic_connection, style = route.style)
+    return _plan_conductor_route_shape(project, action, replacement)
+end
 
 """Plan an explicit semantic cross-reference label addition or update."""
 function plan_cross_reference_label(
@@ -195,6 +284,29 @@ function plan_cross_reference_label(
         [_semantic_sld_command(action, 1, "cross_reference", patch)];
         physical_topology_changed = false,
     )
+end
+
+"""Plan detaching one associative annotation while retaining its visible drafting label."""
+function plan_cross_reference_detachment(
+    project::CanonicalProject,
+    action::ProjectId,
+    label_id::ProjectId,
+)
+    label = drawing_record(project.drawings, label_id)
+    label isa DrawingLabel && !isnothing(label.bound_owner) || _semantic_fail(
+        :cross_reference_detachment_target,
+        "cross-reference detachment requires a bound drawing label",
+    )
+    detached = DrawingLabel(
+        label.identity,
+        label.view,
+        label.layer,
+        label.anchor,
+        label.text,
+        label.provenance;
+        style = label.style,
+    )
+    return _plan_drawing_replacement(project, action, "cross_reference", detached)
 end
 
 """Remove one drawing/view projection while preserving its physical semantic owner."""

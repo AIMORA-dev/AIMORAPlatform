@@ -1,7 +1,11 @@
 using AIMORAProject
 using Dates
 
-primitive = Base.include(@__MODULE__, joinpath(@__DIR__, "canonical_primitives.jl"))
+primitive = if isdefined(@__MODULE__, :build_canonical_primitive_example)
+    build_canonical_primitive_example()
+else
+    Base.include(@__MODULE__, joinpath(@__DIR__, "canonical_primitives.jl"))
+end
 provenance = primitive.voltage.provenance
 schema = primitive.schema
 

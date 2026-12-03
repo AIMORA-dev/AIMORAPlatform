@@ -6,6 +6,8 @@ namespace aimora::studio::protocol::generated {
 
 QString methodName(Method method) {
     switch(method) {
+    case Method::ProjectCreate:
+        return QStringLiteral("project.create");
     case Method::ServiceHello:
         return QStringLiteral("service.hello");
     case Method::ServiceCapabilities:
@@ -49,6 +51,9 @@ QString methodName(Method method) {
 }
 
 std::optional<Method> parseMethod(QStringView value) {
+    if(value == QStringView{u"project.create"}) {
+        return Method::ProjectCreate;
+    }
     if(value == QStringView{u"service.hello"}) {
         return Method::ServiceHello;
     }

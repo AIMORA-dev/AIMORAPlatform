@@ -17,7 +17,23 @@ if length(ARGS) == 2 && ARGS[1] == "--verify-exact-line"
     exit(0)
 end
 
-length(ARGS) == 1 || error("expected an isolated destination project path")
+if length(ARGS) == 3 && ARGS[1] == "--verify-reversed-route"
+    project = open_project(ARGS[2]).value.project
+    route = only(project.drawings.routes)
+    coordinate(x, y) = DrawingCoordinate(parse_exact_decimal(x), parse_exact_decimal(y))
+    route.identity.id == ProjectId("drawing.route.unbound") || error("route identity changed")
+    isnothing(route.semantic_connection) || error("drafting route gained electrical binding")
+    collect(route.points) == [coordinate("10", "10"), coordinate("5", "5"), coordinate("0", "0")] || error("route geometry changed")
+    boundary = only(project.drawings.entities)
+    boundary.identity.id == ProjectId("drawing.route.boundary") || error("boundary identity changed")
+    collect(boundary.points) == [coordinate("15", "0"), coordinate("15", "20")] || error("boundary geometry changed")
+    project_physics_hash(project).sha256 == ARGS[3] || error("drafting changed physics")
+    println("UNBOUND_ROUTE_REOPEN_VERIFIED")
+    exit(0)
+end
+unbound_route = length(ARGS) == 2 && ARGS[1] == "--unbound-route"
+length(ARGS) == 1 || unbound_route || error("expected an isolated destination project path")
+destination = last(ARGS)
 base = include(joinpath(@__DIR__, "..", "examples", "transactional_project.jl"))
 project = base.project
 provenance = project.metadata.provenance
@@ -28,11 +44,16 @@ workspace = DrawingWorkspace(
     documents = [DrawingDocument(ObjectIdentity(document_id), "Native Drawing", [view_id], ProjectId[], provenance)],
     views = [DrawingView(ObjectIdentity(view_id), document_id, "Model", DrawingModelSpace, provenance)],
     layers = [DrawingLayer(ObjectIdentity(layer_id), document_id, "Drafting", provenance)],
+    routes = unbound_route ? [DrawingRoute(ObjectIdentity(ProjectId("drawing.route.unbound")), view_id, layer_id,
+        [DrawingCoordinate(parse_exact_decimal(x), parse_exact_decimal(y)) for (x, y) in (("0", "0"), ("5", "5"), ("10", "10"))], provenance)] : DrawingRoute[],
+    entities = unbound_route ? [DrawingEntity(ObjectIdentity(ProjectId("drawing.route.boundary")), view_id, layer_id, ProjectId("entity.line"),
+        [DrawingCoordinate(parse_exact_decimal(x), parse_exact_decimal(y)) for (x, y) in (("15", "0"), ("15", "20"))], provenance)] : DrawingEntity[],
 )
 drawing_project = CanonicalProject(
     project.metadata, project.registry, project.units, collect(project.records),
     project.graphs, project.asset_library, project.hierarchy, project.control_system,
     project.event_scenarios, project.orchestration, workspace,
 )
-result = save_project(ARGS[1], drawing_project)
-isfile(ARGS[1]) || error("canonical drawing fixture was not saved: $(result)")
+result = save_project(destination, drawing_project)
+isfile(destination) || error("canonical drawing fixture was not saved: $(result)")
+unbound_route && println("UNBOUND_ROUTE_PHYSICS=", project_physics_hash(drawing_project).sha256)

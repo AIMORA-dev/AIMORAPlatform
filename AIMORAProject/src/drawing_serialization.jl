@@ -204,6 +204,20 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "base_point" => _drawing_coordinate(item.base_point),
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.blocks]
+    groups = [Dict(
+        "identity" => _drawing_identity(item.identity),
+        "view" => _drawing_id(item.view),
+        "name" => item.name,
+        "members" => _drawing_list_ids(item.members),
+        "provenance" => _drawing_provenance(item.provenance),
+    ) for item in workspace.groups]
+    selection_sets = [Dict(
+        "identity" => _drawing_identity(item.identity),
+        "view" => _drawing_id(item.view),
+        "name" => item.name,
+        "members" => _drawing_list_ids(item.members),
+        "provenance" => _drawing_provenance(item.provenance),
+    ) for item in workspace.selection_sets]
     entities = [Dict(
         "identity" => _drawing_identity(item.identity),
         "container" => _drawing_id(item.container),
@@ -244,6 +258,13 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "bound_field" => item.bound_field,
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.labels]
+    links = [Dict(
+        "identity" => _drawing_identity(item.identity),
+        "document" => _drawing_id(item.document),
+        "owner" => _drawing_id(item.owner),
+        "target" => item.target,
+        "provenance" => _drawing_provenance(item.provenance),
+    ) for item in workspace.links]
     locks = [Dict(
         "identity" => _drawing_identity(item.identity),
         "owner" => _drawing_id(item.owner),
@@ -251,7 +272,7 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "reason" => item.reason,
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.locks]
-    return Dict(
+    data = Dict(
         "documents" => documents,
         "views" => views,
         "sheets" => sheets,
@@ -259,20 +280,26 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "layers" => layers,
         "styles" => styles,
         "blocks" => blocks,
+        "groups" => groups,
+        "selection_sets" => selection_sets,
         "entities" => entities,
         "projections" => projections,
         "routes" => routes,
         "labels" => labels,
         "locks" => locks,
     )
+    isempty(links) || (data["links"] = links)
+    return data
 end
 
 function _drawing_workspace_ids(workspace::DrawingWorkspace)
     ids = Set{ProjectId}()
     for collection in (
         workspace.documents, workspace.views, workspace.sheets, workspace.viewports,
-        workspace.layers, workspace.styles, workspace.blocks, workspace.entities,
+        workspace.layers, workspace.styles, workspace.blocks, workspace.groups, workspace.entities,
+        workspace.selection_sets,
         workspace.projections, workspace.routes, workspace.labels, workspace.locks,
+        workspace.links,
     )
         union!(ids, (item.identity.id for item in collection))
     end
@@ -388,6 +415,9 @@ end
 
 function _parse_drawing_workspace(payload)
     collection_names = ["documents", "views", "sheets", "viewports", "layers", "styles", "blocks", "entities", "projections", "routes", "labels", "locks"]
+    payload isa AbstractDict && haskey(payload, "groups") && push!(collection_names, "groups")
+    payload isa AbstractDict && haskey(payload, "selection_sets") && push!(collection_names, "selection_sets")
+    payload isa AbstractDict && haskey(payload, "links") && push!(collection_names, "links")
     root = _drawing_map(payload, collection_names, "drawing workspace")
     provenance(value) = _parse_drawing_provenance(value)
     ids(value, role) = ProjectId.(_drawing_string.(value, Ref(role)))
@@ -428,6 +458,19 @@ function _parse_drawing_workspace(payload)
         table = _drawing_map(value, ["identity", "document", "name", "base_point", "provenance"], "drawing block")
         DrawingBlockDefinition(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["document"], "document id")), _drawing_string(table["name"], "block name"), _parse_drawing_coordinate(table["base_point"]), provenance(table["provenance"]))
     end
+    groups = map(_drawing_array(get(root, "groups", Any[]), "groups")) do value
+        table = _drawing_map(value, ["identity", "view", "name", "members", "provenance"], "drawing group")
+        DrawingGroup(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["view"], "group view id")),
+            _drawing_string(table["name"], "group name"), ids(_drawing_array(table["members"], "group members"), "group member id"), provenance(table["provenance"]))
+    end
+    selection_sets = map(_drawing_array(get(root, "selection_sets", Any[]), "selection_sets")) do value
+        table = _drawing_map(value, ["identity", "view", "name", "members", "provenance"], "drawing selection set")
+        DrawingSelectionSet(_parse_drawing_identity(table["identity"]),
+            ProjectId(_drawing_string(table["view"], "selection set view id")),
+            _drawing_string(table["name"], "selection set name"),
+            ids(_drawing_array(table["members"], "selection set members"), "selection set member id"),
+            provenance(table["provenance"]))
+    end
     entities = map(_drawing_array(root["entities"], "entities")) do value
         table = _drawing_map(value, ["identity", "container", "layer", "kind", "points", "style", "block_definition", "provenance"], "drawing entity")
         points = _parse_drawing_coordinate.(_drawing_array(table["points"], "entity points"))
@@ -445,13 +488,39 @@ function _parse_drawing_workspace(payload)
         table = _drawing_map(value, ["identity", "view", "layer", "anchor", "text", "style", "bound_owner", "bound_field", "provenance"], "drawing label")
         DrawingLabel(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["view"], "view id")), ProjectId(_drawing_string(table["layer"], "layer id")), _parse_drawing_coordinate(table["anchor"]), _drawing_string(table["text"], "label text"), provenance(table["provenance"]); style = optional_id(table["style"], "style id"), bound_owner = optional_id(table["bound_owner"], "bound owner id"), bound_field = _drawing_optional(table["bound_field"], value -> _drawing_string(value, "bound field")))
     end
+    links = map(_drawing_array(get(root, "links", Any[]), "links")) do value
+        table = _drawing_map(value,
+            ["identity", "document", "owner", "target", "provenance"], "drawing link")
+        DrawingLink(_parse_drawing_identity(table["identity"]),
+            ProjectId(_drawing_string(table["document"], "link document")),
+            ProjectId(_drawing_string(table["owner"], "link owner")),
+            _drawing_string(table["target"], "link target"), provenance(table["provenance"]))
+    end
     lock_aspects = Dict("position" => DrawingPositionLock, "geometry" => DrawingGeometryLock, "content" => DrawingContentLock, "visibility" => DrawingVisibilityLock)
     locks = map(_drawing_array(root["locks"], "locks")) do value
         table = _drawing_map(value, ["identity", "owner", "aspects", "reason", "provenance"], "drawing lock")
         aspects = [lock_aspects[_drawing_string(item, "lock aspect")] for item in _drawing_array(table["aspects"], "lock aspects")]
         DrawingLock(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["owner"], "lock owner")), aspects, provenance(table["provenance"]); reason = _drawing_string(table["reason"], "lock reason"))
     end
-    return DrawingWorkspace(; documents, views, sheets, viewports, layers, styles, blocks, entities, projections, routes, labels, locks)
+    # Empty transport arrays need explicit domain element types; map may infer
+    # Vector{Union{}} when the encoder supplies an empty bottom-typed array.
+    return DrawingWorkspace(
+        documents = convert(Vector{DrawingDocument}, documents),
+        views = convert(Vector{DrawingView}, views),
+        sheets = convert(Vector{DrawingSheet}, sheets),
+        viewports = convert(Vector{DrawingViewport}, viewports),
+        layers = convert(Vector{DrawingLayer}, layers),
+        styles = convert(Vector{DrawingStyle}, styles),
+        blocks = convert(Vector{DrawingBlockDefinition}, blocks),
+        groups = convert(Vector{DrawingGroup}, groups),
+        selection_sets = convert(Vector{DrawingSelectionSet}, selection_sets),
+        entities = convert(Vector{DrawingEntity}, entities),
+        projections = convert(Vector{DrawingProjection}, projections),
+        routes = convert(Vector{DrawingRoute}, routes),
+        labels = convert(Vector{DrawingLabel}, labels),
+        links = convert(Vector{DrawingLink}, links),
+        locks = convert(Vector{DrawingLock}, locks),
+    )
 end
 
 function _native_symbol(binding::DrawingSymbolBinding)

@@ -5,7 +5,10 @@ module AIMORAService
 import Base: isvalid
 
 using JSON3
+using PrecompileTools: @compile_workload
+import AIMORACatalogs
 import AIMORAProject
+import AIMORASymbols
 using Dates
 using SHA
 using Sockets
@@ -20,9 +23,14 @@ include("inspection.jl")
 include("semantic_editing.jl")
 include("server.jl")
 include("drafting_session.jl")
+include("drafting_clipboard_transport.jl")
+include("drafting_block_metadata.jl")
+include("drafting_block_transforms.jl")
+include("drafting_measurements.jl")
 include("project_creation.jl")
 include("cli.jl")
 include("generator.jl")
+include("drafting_precompile.jl")
 
 export BINARY_FRAME,
        CAPABILITIES,

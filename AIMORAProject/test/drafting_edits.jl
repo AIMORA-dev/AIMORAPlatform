@@ -42,8 +42,16 @@
     inverse_scale = plan_drafting_scale(scaled, ProjectId("action.restore_scale"),
         [line.identity.id], coordinate("0.1", "0.2"), parse_exact_decimal("0.4"))
     @test replay_commands(scaled, collect(inverse_scale.commands)) == created
-    @test semantic_error_code(() -> plan_drafting_scale(created, action, selection,
-        coordinate("0", "0"), parse_exact_decimal("2"))) == :unsupported_drafting_scale
+    mixed_scale = plan_drafting_scale(created, ProjectId("action.scale_mixed_drafting"),
+        selection, coordinate("0", "0"), parse_exact_decimal("2"))
+    mixed_scaled = replay_commands(created, collect(mixed_scale.commands))
+    @test collect(drawing_record(mixed_scaled.drawings, line.identity.id).points) ==
+        [coordinate("0.2", "0.4"), coordinate("2.2", "2.4")]
+    @test drawing_record(mixed_scaled.drawings, label.identity.id).anchor ==
+        coordinate("0.2", "0.4")
+    @test drawing_record(mixed_scaled.drawings, label.identity.id).identity == label.identity
+    @test drawing_record(created.drawings, label.identity.id) == label
+    @test project_physics_hash(mixed_scaled) == project_physics_hash(created)
     @test semantic_error_code(() -> plan_drafting_scale(created, action, [line.identity.id],
         coordinate("0", "0"), parse_exact_decimal("0"))) == :invalid_drafting_scale
     @test semantic_error_code(() -> plan_drafting_scale(project, action, [fixture.route.identity.id],
@@ -64,6 +72,28 @@
         project_resolved_hash(project), RevisionProvenance(ProjectId("action.drafting_base"),
         DateTime(2026, 9, 5), fixture.provenance))
     transaction = begin_project_transaction(revision)
+    @test plan.base_project === project
+    @test plan.base_hash == project_resolved_hash(project)
+    manual = DraftingEditPlan(plan.base_hash, plan.commands,
+        plan.changed_owners, plan.invalidations)
+    @test isnothing(manual.base_project)
+    manual_transaction = begin_project_transaction(revision)
+    @test apply_drafting_edit!(manual_transaction, manual) === manual_transaction
+    @test manual_transaction.working == created
+    invalid = DraftingEditPlan(ContentDigest(repeat("f", 64)), plan.commands,
+        plan.changed_owners, plan.invalidations)
+    unchanged_transaction = begin_project_transaction(revision)
+    @test semantic_error_code(() -> apply_drafting_edit!(unchanged_transaction, invalid)) ==
+        :drafting_edit_base_mismatch
+    @test unchanged_transaction.working === project
+    @test isempty(unchanged_transaction.commands)
+    stale_transaction = begin_project_transaction(revision)
+    apply!(stale_transaction, first(plan.commands))
+    stale_working = stale_transaction.working
+    @test semantic_error_code(() -> apply_drafting_edit!(stale_transaction, plan)) ==
+        :drafting_edit_base_mismatch
+    @test stale_transaction.working === stale_working
+    @test length(stale_transaction.commands) == 1
     @test apply_drafting_edit!(transaction, plan) === transaction
     @test transaction.working == created
     @test semantic_error_code(() -> apply_drafting_edit!(transaction, plan)) ==

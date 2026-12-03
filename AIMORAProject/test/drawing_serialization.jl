@@ -16,6 +16,9 @@ using SHA
     style_id = ProjectId("style.primary")
     block_id = ProjectId("block.bay")
     entity_id = ProjectId("entity.frame")
+    grouped_entity_id = ProjectId("entity.grouped")
+    group_id = ProjectId("group.frame")
+    selection_set_id = ProjectId("selection.primary")
     projection_id = ProjectId("projection.breaker")
     route_id = ProjectId("route.bus")
     label_id = ProjectId("label.breaker")
@@ -33,6 +36,10 @@ using SHA
     ], provenance)
     block = DrawingBlockDefinition(identity(block_id.value), document_id, "Reusable bay", coordinate(0, 0), provenance)
     entity = DrawingEntity(identity(entity_id.value), block_id, layer_id, ProjectId("polyline"), [coordinate(0, 0), coordinate(10, 0), coordinate(10, 5)], provenance; style = style_id)
+    grouped_entity = DrawingEntity(identity(grouped_entity_id.value), model_view_id, layer_id, ProjectId("line"), [coordinate(30, 0), coordinate(40, 0)], provenance; style = style_id)
+    group = DrawingGroup(identity(group_id.value), model_view_id, "Frame", [grouped_entity_id], provenance)
+    selection_set = DrawingSelectionSet(identity(selection_set_id.value), model_view_id,
+        "Primary", [grouped_entity_id], provenance)
     projection = DrawingProjection(identity(projection_id.value), model_view_id, ProjectId("semantic.breaker"), layer_id, coordinate(20, 10), decimal(90), decimal(1), provenance)
     route = DrawingRoute(identity(route_id.value), model_view_id, layer_id, [coordinate(0, 0), coordinate(20, 0), coordinate(20, 10)], provenance; semantic_connection = ProjectId("semantic.bus"), style = style_id)
     label = DrawingLabel(identity(label_id.value), model_view_id, layer_id, coordinate(22, 12), "Q1", provenance; style = style_id, bound_owner = ProjectId("semantic.breaker"), bound_field = "designator")
@@ -46,7 +53,9 @@ using SHA
         layers = [layer],
         styles = [style],
         blocks = [block],
-        entities = [entity],
+        groups = [group],
+        selection_sets = [selection_set],
+        entities = [entity, grouped_entity],
         projections = [projection],
         routes = [route],
         labels = [label],
@@ -73,7 +82,9 @@ using SHA
     @test length(parsed.value.workspace.layers) == 1
     @test length(parsed.value.workspace.styles) == 1
     @test length(parsed.value.workspace.blocks) == 1
-    @test length(parsed.value.workspace.entities) == 1
+    @test length(parsed.value.workspace.groups) == 1
+    @test length(parsed.value.workspace.selection_sets) == 1
+    @test length(parsed.value.workspace.entities) == 2
     @test length(parsed.value.workspace.projections) == 1
     @test length(parsed.value.workspace.routes) == 1
     @test length(parsed.value.workspace.labels) == 1

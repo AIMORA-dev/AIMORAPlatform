@@ -1,4 +1,6 @@
 module AIMORASymbols
+export symbol_projection_bounds, transform_symbol_bounds
+export SymbolTerminalAnchor, symbol_terminal_anchor
 
 using SHA
 using TOML
@@ -109,6 +111,9 @@ struct SymbolDefinition
     default_state::String
     canonical_hash::String
 end
+include("terminal_anchors.jl")
+include("projection_bounds.jl")
+
 struct SymbolLibrary
     id::String; version::String; symbols::Dict{String,SymbolDefinition}
 end

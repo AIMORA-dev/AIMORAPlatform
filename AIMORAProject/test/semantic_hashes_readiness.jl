@@ -1,3 +1,35 @@
+function reference_project_semantic_encoding(project, value, layer)
+    owner = AIMORAProject
+    if value isa PhysicalValue
+        uncertainty = isnothing(value.uncertainty) ? "" : owner._canonical_uncertainty_signature(project, value.uncertainty)
+        return "physical:" * owner._canonical_quantity_signature(project, value.quantity) *
+            ":uncertainty:" * uncertainty * ":provenance:" *
+            (layer == HashPhysicalModel ? "excluded" : owner._scenario_value_signature(value.provenance))
+    elseif value isa ScalarQuantity
+        return owner._canonical_scalar_signature(project, value)
+    elseif value isa ComplexQuantity
+        return owner._canonical_quantity_signature(project, value)
+    elseif value isa QuantityUncertainty
+        return owner._canonical_uncertainty_signature(project, value)
+    elseif value isa ProvenanceSource
+        return layer == HashPhysicalModel ? "provenance:excluded" : owner._scenario_value_signature(value)
+    elseif value isa ObjectIdentity && layer == HashPhysicalModel
+        return "identity:" * value.id.value
+    elseif value isa ArtifactIdentity && layer == HashPhysicalModel
+        return join(("artifact", value.id.value, value.sha256, owner._scenario_value_signature(value.schema)), ':')
+    elseif value isa CanonicalList || value isa AbstractVector || value isa Tuple
+        return "list:[" * join((reference_project_semantic_encoding(project, item, layer) for item in value), ',') * "]"
+    elseif value isa Union{Nothing,Bool,Integer,AbstractString,Symbol,Enum,UUID,VersionNumber,DateTime}
+        return owner._scenario_value_signature(value)
+    end
+    parts = String[]
+    for name in fieldnames(typeof(value))
+        layer == HashPhysicalModel && name in (:provenance, :access) && continue
+        push!(parts, String(name) * "=" * reference_project_semantic_encoding(project, getfield(value, name), layer))
+    end
+    return "struct:" * string(nameof(typeof(value))) * "{" * join(parts, ',') * "}"
+end
+
 function project_with_records(project::CanonicalProject, records)
     return unsafe_project(
         project.metadata,
@@ -16,6 +48,10 @@ end
 @testset "semantic canonicalization separates source resolved physics view and execution" begin
     fixture = ORCHESTRATION_FIXTURE
     project = fixture.project
+    for layer in (HashResolvedProject, HashPhysicalModel, HashViewModel)
+        @test AIMORAProject._semantic_signature(project, project, layer) ==
+            reference_project_semantic_encoding(project, project, layer)
+    end
     execution = ExecutionDependencySignatures(
         ContentDigest(repeat("1", 64)),
         ContentDigest(repeat("2", 64)),
@@ -415,4 +451,5 @@ end
     @test semantic_error_code(() -> dependency_impact(fixture.project, ProjectId[])) == :empty_dependency_roots
 end
 
+include("empty_semantic_views.jl")
 record_project_conformance!(:semantic_hashes_readiness)

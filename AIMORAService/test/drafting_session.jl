@@ -173,7 +173,7 @@ using Test
         @test drawing_record(restored.value.project.drawings, label_id) == label
         request["base_revision"] = drafting_revision(session)
         request["transaction_id"] = "text-invalid"
-        request["attributes"] = Dict("text" => "first\nsecond")
+        request["attributes"] = Dict("text" => "first\rsecond")
         before_invalid_text = session.revision
         @test_throws ServiceError AIMORAService.dispatch_request!(state, "invalid-text", "semantic.commit", request)
         @test session.revision === before_invalid_text
@@ -455,7 +455,140 @@ using Test
         @test exact_arc.kind == ProjectId("entity.arc")
         @test length(exact_arc.points) == 3
         @test project_physics_hash(reopened_arc.value.project) == project_physics_hash(layered_project)
-        arc_request["base_revision"] = arc_reply.result["revision"]
+        dimension_request = copy(layered_request)
+        dimension_request["base_revision"] = arc_reply.result["revision"]
+        dimension_request["transaction_id"] = "aligned-dimension"
+        dimension_request["operation"] = "draw.dimension"
+        dimension_request["points"] = [[0.0, 0.0], [3.0, 0.0], [1.0, 2.0]]
+        dimension_reply = AIMORAService.dispatch_request!(state, "draw-dimension",
+            "semantic.commit", dimension_request)
+        dimension_id = only(dimension_reply.result["changed_owner_ids"])
+        dimension_items = filter(item -> item["owner_id"] == dimension_id,
+            dimension_reply.result["drawing_scene"]["items"])
+        @test length(dimension_items) == 4
+        @test only(filter(item -> item["kind"] == "text", dimension_items))["text"] == "3"
+        dimension_saved = AIMORAService.dispatch_request!(state, "save-dimension",
+            "project.save", Dict("project_id" => dimension_request["project_id"],
+                "base_revision" => dimension_reply.result["revision"]))
+        @test dimension_saved.result["saved"]
+        reopened_dimension = open_project(layered_path)
+        @test !isnothing(reopened_dimension.value)
+        exact_dimension = only(filter(record -> record.kind == ProjectId("entity.dimension"),
+            collect(reopened_dimension.value.project.drawings.entities)))
+        @test exact_dimension.kind == ProjectId("entity.dimension")
+        @test length(exact_dimension.points) == 3
+        @test exact_dimension.points[2].x == parse_exact_decimal("3")
+        leader_request = copy(layered_request)
+        leader_request["base_revision"] = dimension_reply.result["revision"]
+        leader_request["transaction_id"] = "cad-leader"
+        leader_request["operation"] = "draw.leader"
+        leader_request["points"] = [[0.0, 0.0], [2.0, 1.0], [4.0, 1.0]]
+        leader_request["attributes"] = Dict("text" => "Trip circuit breaker")
+        leader_reply = AIMORAService.dispatch_request!(state, "draw-leader",
+            "semantic.commit", leader_request)
+        leader_id = only(filter(id -> endswith(id, ".leader"),
+            leader_reply.result["changed_owner_ids"]))
+        annotation_id = only(filter(id -> endswith(id, ".annotation"),
+            leader_reply.result["changed_owner_ids"]))
+        leader_items = filter(item -> item["owner_id"] == leader_id,
+            leader_reply.result["drawing_scene"]["items"])
+        @test length(leader_items) == 3
+        @test only(filter(item -> item["kind"] == "polyline", leader_items))["points"] ==
+            [[0.0, 0.0], [2.0, 1.0], [4.0, 1.0]]
+        @test count(item -> item["kind"] == "line", leader_items) == 2
+        annotation_item = only(filter(item -> item["owner_id"] == annotation_id,
+            leader_reply.result["drawing_scene"]["items"]))
+        @test annotation_item["kind"] == "text"
+        @test annotation_item["text"] == "Trip circuit breaker"
+        radius_request = copy(layered_request)
+        radius_request["base_revision"] = leader_reply.result["revision"]
+        radius_request["transaction_id"] = "radius-dimension"
+        radius_request["operation"] = "draw.radius_dimension"
+        radius_request["points"] = [[0.0, 0.0], [3.0, 0.0]]
+        radius_reply = AIMORAService.dispatch_request!(state, "draw-radius",
+            "semantic.commit", radius_request)
+        radius_id = only(radius_reply.result["changed_owner_ids"])
+        radius_items = filter(item -> item["owner_id"] == radius_id,
+            radius_reply.result["drawing_scene"]["items"])
+        @test length(radius_items) == 2
+        @test only(filter(item -> item["kind"] == "text", radius_items))["text"] == "R 3"
+        diameter_request = copy(layered_request)
+        diameter_request["base_revision"] = radius_reply.result["revision"]
+        diameter_request["transaction_id"] = "diameter-dimension"
+        diameter_request["operation"] = "draw.diameter_dimension"
+        diameter_request["points"] = [[0.0, 0.0], [3.0, 0.0]]
+        diameter_reply = AIMORAService.dispatch_request!(state, "draw-diameter",
+            "semantic.commit", diameter_request)
+        diameter_id = only(diameter_reply.result["changed_owner_ids"])
+        diameter_items = filter(item -> item["owner_id"] == diameter_id,
+            diameter_reply.result["drawing_scene"]["items"])
+        @test length(diameter_items) == 2
+        @test only(filter(item -> item["kind"] == "text", diameter_items))["text"] == "D 6"
+        angle_request = copy(layered_request)
+        angle_request["base_revision"] = diameter_reply.result["revision"]
+        angle_request["transaction_id"] = "angle-dimension"
+        angle_request["operation"] = "draw.angle_dimension"
+        angle_request["points"] = [[0.0, 0.0], [3.0, 0.0], [0.0, 3.0]]
+        angle_reply = AIMORAService.dispatch_request!(state, "draw-angle",
+            "semantic.commit", angle_request)
+        angle_id = only(angle_reply.result["changed_owner_ids"])
+        angle_items = filter(item -> item["owner_id"] == angle_id,
+            angle_reply.result["drawing_scene"]["items"])
+        @test length(angle_items) == 4
+        @test only(filter(item -> item["kind"] == "text", angle_items))["text"] == "90.0 deg"
+        hatch_request = copy(layered_request)
+        hatch_request["base_revision"] = angle_reply.result["revision"]
+        hatch_request["transaction_id"] = "cad-hatch"
+        hatch_request["operation"] = "draw.hatch"
+        hatch_request["points"] = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]
+        hatch_reply = AIMORAService.dispatch_request!(state, "draw-hatch",
+            "semantic.commit", hatch_request)
+        hatch_id = only(hatch_reply.result["changed_owner_ids"])
+        hatch_items = filter(item -> item["owner_id"] == hatch_id,
+            hatch_reply.result["drawing_scene"]["items"])
+        @test length(hatch_items) > 3
+        @test only(filter(item -> item["kind"] == "polygon", hatch_items))["points"] ==
+            hatch_request["points"]
+        @test count(item -> item["kind"] == "line", hatch_items) > 0
+        table_request = copy(layered_request)
+        table_request["base_revision"] = hatch_reply.result["revision"]
+        table_request["transaction_id"] = "cad-table"
+        table_request["operation"] = "draw.table"
+        table_request["points"] = [[10.0, 20.0]]
+        table_request["attributes"] = Dict(
+            "rows" => [["Circuit", "Rating"], ["CB-01", "132 kV"]],
+            "cell_width" => "12", "cell_height" => "4")
+        table_reply = AIMORAService.dispatch_request!(state, "draw-table",
+            "semantic.commit", table_request)
+        table_group_id = only(filter(id -> endswith(id, ".table.group"),
+            table_reply.result["changed_owner_ids"]))
+        table_member_ids = setdiff(Set(table_reply.result["changed_owner_ids"]),
+            Set([table_group_id]))
+        table_items = filter(item -> item["owner_id"] in table_member_ids,
+            table_reply.result["drawing_scene"]["items"])
+        table_texts = filter(item -> item["kind"] == "text", table_items)
+        @test length(table_items) == 10
+        @test length(table_texts) == 4
+        @test Set(item["text"] for item in table_texts) ==
+            Set(["Circuit", "Rating", "CB-01", "132 kV"])
+        annotations_saved = AIMORAService.dispatch_request!(state, "save-cad-annotations",
+            "project.save", Dict("project_id" => hatch_request["project_id"],
+                "base_revision" => table_reply.result["revision"]))
+        @test annotations_saved.result["saved"]
+        reopened_annotations = open_project(layered_path)
+        @test !isnothing(reopened_annotations.value)
+        annotation_kinds = Set(record.kind.value for record in reopened_annotations.value.project.drawings.entities)
+        @test issubset(Set(["entity.dimension", "entity.radius_dimension",
+            "entity.diameter_dimension", "entity.angle_dimension", "entity.leader", "entity.hatch"]),
+            annotation_kinds)
+        @test any(label -> label.text == "Trip circuit breaker",
+            reopened_annotations.value.project.drawings.labels)
+        @test any(label -> label.text == "132 kV",
+            reopened_annotations.value.project.drawings.labels)
+        table_group = only(filter(group -> group.identity.id.value == table_group_id,
+            collect(reopened_annotations.value.project.drawings.groups)))
+        @test length(table_group.members) == 10
+        arc_request["base_revision"] = table_reply.result["revision"]
         arc_request["transaction_id"] = "collinear-arc"
         arc_request["points"] = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]
         before_bad_arc = read(layered_path)

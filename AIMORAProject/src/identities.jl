@@ -32,14 +32,20 @@ CanonicalList(items::AbstractVector{T}) where {T} = CanonicalList{T}(items)
 CanonicalList{T}() where {T} = CanonicalList{T}(T[])
 
 Base.eltype(::Type{<:CanonicalList{T}}) where {T} = T
-Base.length(items::CanonicalList) = length(items.data)
+Base.length(::CanonicalList{T,D}) where {T,D<:Tuple} = fieldcount(D)
 Base.isempty(items::CanonicalList) = isempty(items.data)
-Base.getindex(items::CanonicalList, index::Int) = items.data[index]
+@noinline Base.getindex(items::CanonicalList{T,D}, index::Int) where {T,D<:Tuple} =
+    getfield(getfield(items, :data), index)::T
 Base.firstindex(::CanonicalList) = 1
 Base.lastindex(items::CanonicalList) = length(items)
 Base.keys(items::CanonicalList) = Base.OneTo(length(items))
 Base.eachindex(items::CanonicalList) = Base.OneTo(length(items))
 Base.iterate(items::CanonicalList, state...) = iterate(items.data, state...)
+Base.iterate(items::CanonicalList) = iterate(items, 1)
+function Base.iterate(items::CanonicalList{T,D}, state::Int) where {T,D<:Tuple}
+    state > fieldcount(D) && return nothing
+    return (items[state]::T, state + 1)::Tuple{T,Int}
+end
 Base.collect(items::CanonicalList{T}) where {T} = T[item for item in items]
 Base.:(==)(left::CanonicalList, right::CanonicalList) = left.data == right.data
 

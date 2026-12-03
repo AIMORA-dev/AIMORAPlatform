@@ -1,5 +1,6 @@
 """Canonical open-text AIMORA project model and public mutation/query boundary."""
 module AIMORAProject
+export translate_drawing_coordinate
 
 using Dates
 using SHA
@@ -52,6 +53,14 @@ export AllowedStringConstraint,
     AddDrawingRecordPatch,
     CanonicalDrawingRecord,
     DrawingBlockDefinition,
+    DrawingGroup,
+    DrawingSelectionSet,
+    plan_drafting_block_member_removal,
+    plan_drafting_group_creation,
+    plan_drafting_group_ungroup,
+    plan_drafting_selection_set_creation,
+    plan_drafting_selection_set_deletion,
+    plan_drafting_selection_set_rename,
     DrawingCoordinate,
     DrawingDocument,
     DrawingEntity,
@@ -75,6 +84,7 @@ export AllowedStringConstraint,
     DrawingStyle,
     DrawingStyleKind,
     DrawingStyleProperty,
+    DrawingLink,
     DrawingStyleValue,
     DrawingTextStyle,
     DrawingView,
@@ -746,6 +756,7 @@ export SemanticSldEditPlan,
     apply_semantic_sld_edit!,
     plan_conductor_route_edit,
     plan_cross_reference_label,
+    plan_cross_reference_detachment,
     plan_equipment_placement,
     plan_physical_asset_deletion,
     plan_projection_edit,
@@ -803,9 +814,27 @@ include("drafting_text.jl")
 include("drafting_explode.jl")
 include("drafting_join.jl")
 include("drafting_layers.jl")
+include("drafting_appearance.jl")
+include("drafting_links.jl")
+include("drafting_line_split.jl")
+include("drafting_line_trim.jl")
+include("drafting_path_removal.jl")
+include("drafting_line_offset.jl")
+include("drafting_path_reversal.jl")
+include("drafting_clipboard.jl")
+include("drafting_clipboard_blocks.jl")
+include("drafting_clipboard_payload.jl")
+include("drafting_blocks.jl")
+include("drafting_block_transforms.jl")
+include("drafting_block_management.jl")
+include("drafting_groups.jl")
+include("drafting_selection_sets.jl")
+include("drafting_measurements.jl")
 include("drawing_creation.jl")
 include("builders_queries.jl")
 include("table_views.jl")
 include("format_integration.jl")
+include("physical_graph_format.jl")
+include("project_directory_publication.jl")
 
 end

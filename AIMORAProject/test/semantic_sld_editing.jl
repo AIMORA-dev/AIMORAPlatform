@@ -178,6 +178,53 @@ using Dates
     rerouted = replay_commands(connected, collect(route_edit.commands))
     @test project_physics_hash(rerouted) == project_physics_hash(connected)
 
+    @testset "connection bend grips preserve terminals and exact history" begin
+        owner = moved_route.identity.id
+        for (operation, index, destination) in (
+            (:move, 2, drawing.coordinate("52.125", "38.0625")),
+            (:insert, 1, drawing.coordinate("55", "30")),
+            (:remove, 2, drawing.coordinate("0", "0")),
+        )
+            plan = plan_conductor_route_grip(rerouted, ProjectId("action.route.$operation"),
+                moved_route.view, owner, operation, index, destination)
+            edited = replay_commands(rerouted, collect(plan.commands))
+            record = drawing_record(edited.drawings, owner)
+            @test record.identity == moved_route.identity
+            @test record.semantic_connection == moved_route.semantic_connection
+            @test first(record.points) == first(moved_route.points)
+            @test last(record.points) == last(moved_route.points)
+            @test project_physics_hash(edited) == project_physics_hash(rerouted)
+            @test edited.graphs == rerouted.graphs
+            expected = collect(moved_route.points)
+            if operation == :move
+                expected[index] = destination
+            elseif operation == :insert
+                insert!(expected, index + 1, destination)
+            else
+                deleteat!(expected, index)
+            end
+            @test collect(record.points) == expected
+            undo = plan_drafting_command_replay(edited, ProjectId("action.route.undo.$operation"),
+                inverse_commands(rerouted, collect(plan.commands)))
+            restored = replay_commands(edited, collect(undo.commands))
+            @test restored.drawings == rerouted.drawings
+            redo = plan_drafting_command_replay(restored, ProjectId("action.route.redo.$operation"),
+                collect(plan.commands))
+            @test replay_commands(restored, collect(redo.commands)).drawings == edited.drawings
+        end
+        for index in (0, 1, length(moved_route.points), length(moved_route.points) + 1)
+            @test_throws SemanticValidationError plan_conductor_route_grip(rerouted,
+                ProjectId("action.route.endpoint"), moved_route.view, owner, :move, index,
+                drawing.coordinate("52", "38"))
+        end
+        @test_throws SemanticValidationError plan_conductor_route_grip(rerouted,
+            ProjectId("action.route.collapsed"), moved_route.view, owner, :move, 2,
+            first(moved_route.points))
+        @test_throws SemanticValidationError plan_conductor_route_grip(rerouted,
+            ProjectId("action.route.cross_view"), ProjectId("drawing.view.other"), owner,
+            :insert, 1, drawing.coordinate("55", "30"))
+    end
+
     label = DrawingLabel(
         ObjectIdentity(ProjectId("drawing.label.bus_MV.reference")),
         drawing.model_view.identity.id,
@@ -195,6 +242,37 @@ using Dates
     )
     labelled = replay_commands(rerouted, collect(label_plan.commands))
     @test drawing_record(labelled.drawings, label.identity.id) == label
+    typography_plan = plan_drafting_appearance(
+        labelled,
+        ProjectId("action.style_cross_reference"),
+        drawing.model_view.identity.id,
+        [label.identity.id];
+        font_bold = true,
+    )
+    styled_labelled = replay_commands(labelled, collect(typography_plan.commands))
+    styled_label = drawing_record(styled_labelled.drawings, label.identity.id)
+    @test styled_label.bound_owner == label.bound_owner
+    @test styled_label.bound_field == label.bound_field
+    @test only(property.value for property in drawing_record(styled_labelled.drawings,
+        styled_label.style).properties if property.name == ProjectId("property.font_bold")) === true
+    @test project_physics_hash(styled_labelled) == project_physics_hash(labelled)
+    @test replay_commands(styled_labelled, inverse_commands(labelled,
+        collect(typography_plan.commands))).drawings == labelled.drawings
+    detachment = plan_cross_reference_detachment(
+        labelled,
+        ProjectId("action.detach_cross_reference"),
+        label.identity.id,
+    )
+    detached = replay_commands(labelled, collect(detachment.commands))
+    detached_label = drawing_record(detached.drawings, label.identity.id)
+    @test detached_label isa DrawingLabel
+    @test isnothing(detached_label.bound_owner)
+    @test isnothing(detached_label.bound_field)
+    @test detached_label.text == label.text
+    @test detached_label.anchor == label.anchor
+    @test project_physics_hash(detached) == project_physics_hash(labelled)
+    restored = replay_commands(detached, inverse_commands(labelled, collect(detachment.commands)))
+    @test drawing_record(restored.drawings, label.identity.id) == label
 
     deletion = plan_physical_asset_deletion(
         labelled,

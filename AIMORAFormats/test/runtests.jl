@@ -1047,3 +1047,5 @@ include("native_migrations.jl")
 include("drawing_documents.jl")
 include("release_boundary.jl")
 include("conformance.jl")
+
+include("project_preferences.jl")

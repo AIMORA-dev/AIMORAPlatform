@@ -5,6 +5,8 @@ include(joinpath(@__DIR__, "..", "src", "AIMORASymbols.jl"))
 using .AIMORASymbols
 
 const SYMBOL_ROOT = normpath(joinpath(@__DIR__, ".."))
+include("terminal_anchors.jl")
+include("projection_bounds.jl")
 const EXPECTED_IDS = Set([
     "converter.ac_dc", "load.static", "machine.induction_motor", "machine.synchronous_generator",
     "measurement.current_transformer", "measurement.voltage_transformer", "network.cable", "network.overhead_line",

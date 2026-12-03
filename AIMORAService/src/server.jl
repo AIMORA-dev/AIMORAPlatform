@@ -179,7 +179,7 @@ function _open_project!(state::ServiceState, parameters::AbstractDict)
     previously_open = haskey(state.projects, project_id)
     state.projects[project_id] = record
     try
-        return mode == "drafting" ? _open_drafting_session!(state, record, parameters) :
+        return mode == "drafting" ? Base.inferencebarrier(_open_drafting_session!)(state, record, parameters) :
             _describe_project(state, Dict("project_id" => project_id))
     catch
         previously_open || delete!(state.projects, project_id)
@@ -344,40 +344,50 @@ function dispatch_request!(
             result = Dict{String,Any}("accepted" => true),
             shutdown_after_response = true,
         )
-    elseif method == "project.open"
-        return ServiceReply(result = _open_project!(state, parameters))
+    end
+    return Base.inferencebarrier(_dispatch_application_request!)(state, request_id, method, parameters)
+end
+
+function _dispatch_application_request!(
+    state::ServiceState,
+    request_id::AbstractString,
+    method::AbstractString,
+    parameters::AbstractDict,
+)
+    if method == "project.open"
+        return ServiceReply(result = Base.inferencebarrier(_open_project!)(state, parameters))
     elseif method == "project.create"
-        return ServiceReply(result = _create_drawing_project!(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_create_drawing_project!)(state, parameters))
     elseif method == "project.describe"
-        return ServiceReply(result = _describe_project(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_describe_project)(state, parameters))
     elseif method == "project.save"
-        return ServiceReply(result = _save_project!(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_save_project!)(state, parameters))
     elseif method == "project.close"
-        return ServiceReply(result = _close_project!(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_close_project!)(state, parameters))
     elseif method == "inspector.describe"
-        return ServiceReply(result = _describe_inspection(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_describe_inspection)(state, parameters))
     elseif method == "inspector.commit"
-        return ServiceReply(result = _commit_inspection(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_commit_inspection)(state, parameters))
     elseif method == "inspector.undo"
-        return ServiceReply(result = _history_inspection(state, parameters, :undo))
+        return ServiceReply(result = Base.inferencebarrier(_history_inspection)(state, parameters, :undo))
     elseif method == "inspector.redo"
-        return ServiceReply(result = _history_inspection(state, parameters, :redo))
+        return ServiceReply(result = Base.inferencebarrier(_history_inspection)(state, parameters, :redo))
     elseif method == "semantic.commit"
-        return ServiceReply(result = _commit_semantic_edit(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_commit_semantic_edit)(state, parameters))
     elseif method == "artifact.open"
-        return ServiceReply(result = _open_artifact!(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_open_artifact!)(state, parameters))
     elseif method == "result.window"
-        return _result_window(state, parameters)
+        return Base.inferencebarrier(_result_window)(state, parameters)
     elseif method == "request.cancel"
-        return ServiceReply(result = _cancel_request!(state, parameters))
+        return ServiceReply(result = Base.inferencebarrier(_cancel_request!)(state, parameters))
     elseif method == "worker.start"
-        return ServiceReply(result = start_worker!(state.workers))
+        return ServiceReply(result = Base.inferencebarrier(start_worker!)(state.workers))
     elseif method == "worker.status"
         worker_id = _required_string(parameters, "worker_id"; maximum_bytes = 128)
-        return ServiceReply(result = worker_status(state.workers, worker_id))
+        return ServiceReply(result = Base.inferencebarrier(worker_status)(state.workers, worker_id))
     elseif method == "worker.stop"
         worker_id = _required_string(parameters, "worker_id"; maximum_bytes = 128)
-        return ServiceReply(result = stop_worker!(state.workers, worker_id))
+        return ServiceReply(result = Base.inferencebarrier(stop_worker!)(state.workers, worker_id))
     end
     throw(ServiceError("METHOD_NOT_FOUND", "The requested method is not supported."))
 end

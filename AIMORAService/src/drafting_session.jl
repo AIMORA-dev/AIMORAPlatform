@@ -50,14 +50,110 @@ function register_drafting_session!(
 end
 
 function _bounded_drafting_response(session::DraftingSession, result)
+    for key in ("changed_owner_ids", "affected_view_ids", "invalidations", "issues")
+        values = get(result, key, Any[])
+        values isa AbstractVector ||
+            throw(ServiceError("INTERNAL_ERROR", "Drafting impact fields must be arrays."))
+        length(values) <= session.limits.max_semantic_ids ||
+            throw(ServiceError("RESOURCE_TOO_LARGE", "Drafting impact limit was exceeded."))
+    end
     ncodeunits(JSON3.write(result)) <= session.limits.max_control_frame_bytes - 1024 ||
         throw(ServiceError("RESOURCE_TOO_LARGE", "The drawing display exceeds the control-frame budget."))
     return result
 end
 
+const _DRAFTING_SYMBOL_ROOT = normpath(joinpath(dirname(pathof(AIMORASymbols)), ".."))
+const _DRAFTING_SYMBOL_LIBRARY = AIMORASymbols.load_library(_DRAFTING_SYMBOL_ROOT)
+const _DRAFTING_EQUIPMENT_CATALOG_PATH = normpath(joinpath(
+    dirname(pathof(AIMORACatalogs)), "..", "equipment", "system.toml"))
+const _DRAFTING_EQUIPMENT_CATALOG_HASH = bytes2hex(
+    SHA.sha256(read(_DRAFTING_EQUIPMENT_CATALOG_PATH)))
+const _DRAFTING_EQUIPMENT_SYMBOLS = Dict(
+    entry.catalogue_id => entry.symbol_id
+    for entry in AIMORACatalogs.equipment_terminal_inventory()
+)
+
+function _drawing_symbol_number(value::AbstractString)
+    parts = split(value, '/'; limit = 2)
+    numerator = parse(BigInt, parts[1])
+    denominator = length(parts) == 2 ? parse(BigInt, parts[2]) : BigInt(1)
+    denominator > 0 || throw(ServiceError("INVALID_PROJECT", "Symbol coordinates have an invalid denominator."))
+    result = Float64(numerator // denominator)
+    isfinite(result) || throw(ServiceError("RESOURCE_TOO_LARGE", "Symbol coordinates exceed the display range."))
+    return result
+end
+
+function _drawing_symbol_matrix(scale_x, scale_y, rotation_degrees, translation_x, translation_y)
+    angle = deg2rad(Float64(rotation_degrees))
+    cosine, sine = cos(angle), sin(angle)
+    return (scale_x * cosine, scale_x * sine, -scale_y * sine, scale_y * cosine,
+        Float64(translation_x), Float64(translation_y))
+end
+
+function _drawing_symbol_projection_matrix(projection, variant)
+    local_transform = variant.transform
+    local_matrix = _drawing_symbol_matrix(
+        Float64(local_transform.scale_x.value), Float64(local_transform.scale_y.value),
+        local_transform.rotation_degrees, Float64(local_transform.translation.x.value),
+        Float64(local_transform.translation.y.value))
+    projected = _drawing_symbol_matrix(
+        parse(Float64, string(projection.scale)), parse(Float64, string(projection.scale)),
+        parse(Float64, string(projection.rotation_degrees)),
+        parse(Float64, string(projection.position.x)), parse(Float64, string(projection.position.y)))
+    a, b, c, d, x, y = local_matrix
+    p, q, r, s, tx, ty = projected
+    matrix = (p * a + r * b, q * a + s * b, p * c + r * d, q * c + s * d,
+        p * x + r * y + tx, q * x + s * y + ty)
+    all(isfinite, matrix) || throw(ServiceError(
+        "RESOURCE_TOO_LARGE", "Semantic symbol transform exceeds the display range."))
+    return collect(matrix)
+end
+
+function _drawing_symbol_geometry(symbol, state, level_of_detail, geometry_key)
+    variant = AIMORASymbols.select_variant(symbol; state, level_of_detail)
+    compiled = AIMORASymbols.compile_symbol(symbol, AIMORASymbols.RetainedSceneTarget();
+        state, level_of_detail)
+    primitives = Any[]
+    for (index, command) in enumerate(compiled.commands)
+        style = get(symbol.styles, command.style, nothing)
+        isnothing(style) && throw(ServiceError(
+            "INVALID_PROJECT", "A semantic symbol references an unknown drawing style."))
+        points = Any[Any[_drawing_symbol_number(point.x), _drawing_symbol_number(point.y)]
+            for point in command.points]
+        radii = Any[_drawing_symbol_number(radius) for radius in command.radii]
+        angles = Int.(command.angles)
+        stroke_width = Float64(style.stroke_width.value)
+        isfinite(stroke_width) && 0 < stroke_width <= 1000 || throw(ServiceError(
+            "RESOURCE_TOO_LARGE", "Semantic symbol stroke width exceeds the display range."))
+        occursin(r"^#[0-9a-fA-F]{6}$", style.stroke) || throw(ServiceError(
+            "INVALID_PROJECT", "Semantic symbol stroke must be an opaque #RRGGBB value."))
+        fill = style.fill == "none" ? "#00000000" : style.fill
+        (fill == "#00000000" || occursin(r"^#[0-9a-fA-F]{6}$", fill)) || throw(ServiceError(
+            "INVALID_PROJECT", "Semantic symbol fill must be none or an opaque #RRGGBB value."))
+        primitive_id = parse(UInt64,
+            bytes2hex(SHA.sha256(codeunits(string(geometry_key, ":", index))))[1:16]; base = 16)
+        primitive_id == 0 && (primitive_id = UInt64(index))
+        push!(primitives, Dict{String,Any}(
+            "id" => string(primitive_id), "kind" => String(command.kind), "points" => points,
+            "radii" => radii, "angles" => angles, "stroke_color" => lowercase(style.stroke),
+            "fill_color" => lowercase(fill), "stroke_width" => stroke_width))
+    end
+    return Dict{String,Any}(
+        "geometry_id" => string(geometry_key), "symbol_id" => symbol.id,
+        "content_sha256" => symbol.canonical_hash, "primitives" => primitives),
+        variant
+end
+
 function _drafting_scene(project, view_id, limits)
     items = Any[]
+    styles = Dict(style.identity.id => style for style in project.drawings.styles)
     unsupported = String[]
+    symbol_geometries = Any[]
+    symbol_instances = Any[]
+    symbol_geometry_ids = Dict{String,UInt64}()
+    geometry_signatures = Dict{UInt64,String}()
+    graph_projections = Dict(item.identity.id => item for item in project.graphs.view_projections)
+    semantic_assets = Dict(item.identity.id => item for item in project.asset_library.assets)
     point_count = 0
     item_ids = Set{String}()
     function display_point(point)
@@ -65,16 +161,35 @@ function _drafting_scene(project, view_id, limits)
         all(isfinite, values) || throw(ServiceError("RESOURCE_TOO_LARGE", "Drawing coordinates exceed display range."))
         return values
     end
-    function add_item(record, kind, points; text = nothing, rendered_points = nothing)
-        point_count += isnothing(rendered_points) ? length(points) : length(rendered_points)
+    function add_item(record, kind, points; text = nothing, rendered_points = nothing,
+        ellipse_bounds = nothing,
+        owner_id = record.identity.id.value, presentation_id = record.identity.id.value,
+        member_id = nothing)
+        point_count += (isnothing(rendered_points) ? length(points) : length(rendered_points)) +
+            (isnothing(ellipse_bounds) ? 0 : length(ellipse_bounds))
         point_count <= limits.max_semantic_points ||
             throw(ServiceError("RESOURCE_TOO_LARGE", "The drawing display point budget was exceeded."))
-        id = string(parse(UInt64, bytes2hex(sha256(record.identity.id.value))[1:16]; base = 16))
+        id = string(parse(UInt64, bytes2hex(sha256(presentation_id))[1:16]; base = 16))
         id != "0" && !(id in item_ids) ||
             throw(ServiceError("INTERNAL_ERROR", "Drawing display identity collision."))
         push!(item_ids, id)
-        item = Dict{String,Any}("item_id" => id, "owner_id" => record.identity.id.value,
+        item = Dict{String,Any}("item_id" => id, "owner_id" => owner_id,
             "kind" => kind, "points" => isnothing(rendered_points) ? display_point.(points) : rendered_points)
+        isnothing(ellipse_bounds) || (item["ellipse_bounds"] = display_point.(ellipse_bounds))
+        if record isa AIMORAProject.DrawingEntity &&
+            record.kind == AIMORAProject.ProjectId("entity.arc") &&
+            record.container == view_id && isnothing(member_id)
+            point_count += 4
+            point_count <= limits.max_semantic_points || throw(ServiceError(
+                "RESOURCE_TOO_LARGE", "Arc metadata exceeds the drawing display point budget."))
+            geometry = AIMORAProject.drawing_arc_display_geometry(record.points...)
+            sweep = mod(geometry.finish_angle - geometry.start_angle, 2pi)
+            geometry.clockwise && (sweep -= 2pi)
+            item["arc_points"] = display_point.(record.points)
+            item["arc_geometry"] = Dict("center" => [geometry.center_x, geometry.center_y],
+                "radius" => geometry.radius, "start_degrees" => rad2deg(geometry.start_angle),
+                "sweep_degrees" => rad2deg(sweep))
+        end
         if kind == "circle"
             length(points) == 2 || throw(ServiceError("INVALID_PROJECT", "A circle requires a center and circumference point."))
             center, edge = item["points"]
@@ -84,27 +199,308 @@ function _drafting_scene(project, view_id, limits)
                 throw(ServiceError("RESOURCE_TOO_LARGE", "The circle exceeds the drawing display range."))
         end
         isnothing(text) || (item["text"] = text)
+        isnothing(member_id) || (item["member_id"] = member_id)
+        if !isnothing(record.style)
+            style = get(styles, record.style, nothing)
+            isnothing(style) && throw(ServiceError("INVALID_PROJECT", "A drawing style is missing."))
+            for property in style.properties
+                if property.name.value == "property.color"
+                    property.value isa AbstractString && occursin(r"^#[0-9a-fA-F]{6}$", property.value) ||
+                        throw(ServiceError("INVALID_PROJECT", "Drawing stroke color must use opaque #RRGGBB notation."))
+                    item["stroke_color"] = lowercase(property.value)
+                elseif property.name.value == "property.line_pattern"
+                    property.value in ("solid", "dash", "dot", "dash_dot") ||
+                        throw(ServiceError("INVALID_PROJECT", "Unsupported drawing line pattern."))
+                    item["stroke_pattern"] = property.value
+                elseif property.name.value == "property.stroke_width"
+                    property.value isa AIMORAProject.ExactDecimal ||
+                        throw(ServiceError("INVALID_PROJECT", "Drawing stroke width must be an exact decimal in drawing units."))
+                    width = parse(Float64, string(property.value))
+                    isfinite(width) && 0 < width <= 1000 ||
+                        throw(ServiceError("RESOURCE_TOO_LARGE", "Stroke width exceeds the positive drawing display range."))
+                    item["stroke_width"] = width
+                elseif property.name.value == "property.plot_lineweight"
+                    property.value isa AIMORAProject.ExactDecimal ||
+                        throw(ServiceError("INVALID_PROJECT", "Plot lineweight must be an exact decimal in drawing units."))
+                    width = parse(Float64, string(property.value))
+                    isfinite(width) && 0 < width <= 1000 ||
+                        throw(ServiceError("RESOURCE_TOO_LARGE", "Plot lineweight exceeds the positive drawing display range."))
+                    item["plot_lineweight"] = width
+                elseif kind == "text" && property.name.value == "property.paragraph_width"
+                    property.value isa AIMORAProject.ExactDecimal ||
+                        throw(ServiceError("INVALID_PROJECT", "Paragraph width must be an exact decimal."))
+                    width = parse(Float64, string(property.value))
+                    isfinite(width) && 0 <= width <= 1000 ||
+                        throw(ServiceError("RESOURCE_TOO_LARGE", "Paragraph width exceeds the display range."))
+                    item["paragraph_width"] = width
+                elseif kind == "text" && property.name.value == "property.font_family"
+                    property.value isa AbstractString && 0 < ncodeunits(strip(property.value)) <= 256 &&
+                        !any(iscntrl, property.value) || throw(ServiceError("INVALID_PROJECT", "Invalid drawing font family."))
+                    item["font_family"] = property.value
+                elseif kind == "text" && property.name.value == "property.font_point_size"
+                    property.value isa AIMORAProject.ExactDecimal ||
+                        throw(ServiceError("INVALID_PROJECT", "Drawing font size must be an exact decimal in points."))
+                    size = parse(Float64, string(property.value))
+                    isfinite(size) && 0 < size <= 1000 ||
+                        throw(ServiceError("RESOURCE_TOO_LARGE", "Font size exceeds the drawing display range."))
+                    item["font_point_size"] = size
+                elseif kind == "text" && property.name.value in ("property.font_bold", "property.font_italic")
+                    property.value isa Bool || throw(ServiceError("INVALID_PROJECT", "Font emphasis must be Boolean."))
+                    item[property.name.value == "property.font_bold" ? "font_bold" : "font_italic"] = property.value
+                end
+            end
+        end
         push!(items, item)
     end
+    function render_dimension(entity; owner_id = entity.identity.id.value,
+        presentation_id = entity.identity.id.value)
+        length(entity.points) == 3 || throw(ServiceError(
+            "INVALID_PROJECT", "A dimension requires two extension origins and one offset point."))
+        first_point, second_point, offset_point = entity.points
+        display_exact(value) = Float64(BigFloat(value.numerator) / BigFloat(value.denominator))
+        dx = display_exact(AIMORAProject.exact_rational(second_point.x) -
+            AIMORAProject.exact_rational(first_point.x))
+        dy = display_exact(AIMORAProject.exact_rational(second_point.y) -
+            AIMORAProject.exact_rational(first_point.y))
+        length_value = hypot(dx, dy)
+        isfinite(length_value) && length_value > 0 || throw(ServiceError(
+            "INVALID_PROJECT", "A dimension requires distinct extension origins."))
+        nx = -dy / length_value
+        ny = dx / length_value
+        offset_x = display_exact(AIMORAProject.exact_rational(offset_point.x) -
+            AIMORAProject.exact_rational(first_point.x))
+        offset_y = display_exact(AIMORAProject.exact_rational(offset_point.y) -
+            AIMORAProject.exact_rational(first_point.y))
+        offset = (offset_x * nx) + (offset_y * ny)
+        isfinite(offset) && abs(offset) > 1.0e-12 || throw(ServiceError(
+            "INVALID_PROJECT", "A dimension offset must be nonzero."))
+        display_first = display_point(first_point)
+        display_second = display_point(second_point)
+        display_dimension_first = [display_first[1] + (nx * offset), display_first[2] + (ny * offset)]
+        display_dimension_second = [display_second[1] + (nx * offset), display_second[2] + (ny * offset)]
+        measured = AIMORAProject.measure_drafting_distance(first_point, second_point)
+        value_text = isnothing(measured.exact_distance) ?
+            "sqrt(" * string(measured.squared_distance) * ")" :
+            _drawing_measurement_decimal(measured.exact_distance)
+        to_coordinate(values) = AIMORAProject.DrawingCoordinate(
+            AIMORAProject.parse_exact_decimal(string(values[1])),
+            AIMORAProject.parse_exact_decimal(string(values[2])))
+        add_item(entity, "line", [first_point, to_coordinate(display_dimension_first)];
+            owner_id, presentation_id = presentation_id * ".extension1")
+        add_item(entity, "line", [second_point, to_coordinate(display_dimension_second)];
+            owner_id, presentation_id = presentation_id * ".extension2")
+        add_item(entity, "line", [to_coordinate(display_dimension_first),
+            to_coordinate(display_dimension_second)];
+            owner_id, presentation_id = presentation_id * ".dimension")
+        midpoint = [(display_dimension_first[1] + display_dimension_second[1]) / 2,
+            (display_dimension_first[2] + display_dimension_second[2]) / 2]
+        add_item(entity, "text", [to_coordinate([
+            midpoint[1] + nx * offset * 0.15, midpoint[2] + ny * offset * 0.15])];
+            text = value_text, owner_id, presentation_id = presentation_id * ".text")
+    end
+    function render_radial_dimension(entity; owner_id = entity.identity.id.value,
+        presentation_id = entity.identity.id.value, diameter::Bool = false)
+        length(entity.points) == 2 || throw(ServiceError(
+            "INVALID_PROJECT", "A radial dimension requires a center and circumference point."))
+        center, edge = entity.points
+        display_center = display_point(center)
+        display_edge = display_point(edge)
+        dx = display_edge[1] - display_center[1]
+        dy = display_edge[2] - display_center[2]
+        radius = hypot(dx, dy)
+        isfinite(radius) && radius > 0 || throw(ServiceError(
+            "INVALID_PROJECT", "A radial dimension requires a positive radius."))
+        measured = AIMORAProject.measure_drafting_distance(center, edge)
+        exact_value = measured.exact_distance
+        value_text = if isnothing(exact_value)
+            radicand = measured.squared_distance
+            if diameter
+                radicand = AIMORAProject.ExactDecimal(
+                    radicand.coefficient * 4, radicand.exponent)
+            end
+            "sqrt(" * _drawing_measurement_decimal(radicand) * ")"
+        elseif diameter
+            _drawing_measurement_decimal(AIMORAProject.ExactDecimal(
+                exact_value.coefficient * 2, exact_value.exponent))
+        else
+            _drawing_measurement_decimal(exact_value)
+        end
+        to_coordinate(values) = AIMORAProject.DrawingCoordinate(
+            AIMORAProject.parse_exact_decimal(string(values[1])),
+            AIMORAProject.parse_exact_decimal(string(values[2])))
+        start_point = diameter ? [-dx + display_center[1], -dy + display_center[2]] : display_center
+        add_item(entity, "line", [to_coordinate(start_point), edge];
+            owner_id, presentation_id = presentation_id * ".shaft")
+        midpoint = [(start_point[1] + display_edge[1]) / 2,
+            (start_point[2] + display_edge[2]) / 2]
+        add_item(entity, "text", [to_coordinate(midpoint)];
+            text = (diameter ? "D " : "R ") * value_text,
+            owner_id, presentation_id = presentation_id * ".text")
+    end
+    function render_angle_dimension(entity; owner_id = entity.identity.id.value,
+        presentation_id = entity.identity.id.value)
+        length(entity.points) == 3 || throw(ServiceError(
+            "INVALID_PROJECT", "An angular dimension requires a vertex and two ray points."))
+        vertex, first_ray, second_ray = entity.points
+        display_vertex = display_point(vertex)
+        display_first = display_point(first_ray)
+        display_second = display_point(second_ray)
+        first_dx, first_dy = display_first[1] - display_vertex[1], display_first[2] - display_vertex[2]
+        second_dx, second_dy = display_second[1] - display_vertex[1], display_second[2] - display_vertex[2]
+        first_length, second_length = hypot(first_dx, first_dy), hypot(second_dx, second_dy)
+        isfinite(first_length) && isfinite(second_length) && first_length > 0 && second_length > 0 ||
+            throw(ServiceError("INVALID_PROJECT", "An angular dimension requires nonzero rays."))
+        cosine = ((first_dx * second_dx) + (first_dy * second_dy)) / (first_length * second_length)
+        angle = acos(clamp(cosine, -1.0, 1.0))
+        angle > 1.0e-12 && angle < (2 * pi - 1.0e-12) ||
+            throw(ServiceError("INVALID_PROJECT", "An angular dimension requires distinct rays."))
+        first_heading, second_heading = atan(first_dy, first_dx), atan(second_dy, second_dx)
+        sweep = mod(second_heading - first_heading, 2 * pi)
+        if sweep > pi
+            first_heading, sweep = second_heading, 2 * pi - sweep
+        end
+        radius = min(first_length, second_length) * 0.35
+        arc_points = [[display_vertex[1] + radius * cos(first_heading + sweep * index / 24),
+            display_vertex[2] + radius * sin(first_heading + sweep * index / 24)] for index in 0:24]
+        to_coordinate(values) = AIMORAProject.DrawingCoordinate(
+            AIMORAProject.parse_exact_decimal(string(values[1])),
+            AIMORAProject.parse_exact_decimal(string(values[2])))
+        add_item(entity, "line", [vertex, first_ray];
+            owner_id, presentation_id = presentation_id * ".ray1")
+        add_item(entity, "line", [vertex, second_ray];
+            owner_id, presentation_id = presentation_id * ".ray2")
+        add_item(entity, "polyline", [vertex]; rendered_points = arc_points,
+            owner_id, presentation_id = presentation_id * ".arc")
+        degrees = angle * 180 / pi
+        midpoint_heading = first_heading + sweep / 2
+        add_item(entity, "text", [to_coordinate([
+            display_vertex[1] + radius * 1.1 * cos(midpoint_heading),
+            display_vertex[2] + radius * 1.1 * sin(midpoint_heading)])];
+            text = string(round(degrees, digits = 12)) * " deg",
+            owner_id, presentation_id = presentation_id * ".text")
+    end
+    function render_hatch(entity; owner_id = entity.identity.id.value,
+        presentation_id = entity.identity.id.value)
+        length(entity.points) >= 3 || throw(ServiceError(
+            "INVALID_PROJECT", "A hatch requires a polygon boundary."))
+        boundary = display_point.(entity.points)
+        add_item(entity, "polygon", entity.points; owner_id,
+            presentation_id = presentation_id * ".boundary")
+        min_x = minimum(point[1] for point in boundary)
+        max_x = maximum(point[1] for point in boundary)
+        min_y = minimum(point[2] for point in boundary)
+        max_y = maximum(point[2] for point in boundary)
+        width, height = max_x - min_x, max_y - min_y
+        isfinite(width) && isfinite(height) && width > 0 && height > 0 || throw(ServiceError(
+            "INVALID_PROJECT", "A hatch boundary must have positive extent."))
+        to_coordinate(values) = AIMORAProject.DrawingCoordinate(
+            AIMORAProject.parse_exact_decimal(string(values[1])),
+            AIMORAProject.parse_exact_decimal(string(values[2])))
+        spacing = max(max(width, height) / 16, 1.0e-6)
+        line_index = 0
+        for y in (min_y + spacing / 2):spacing:(max_y - spacing / 2)
+            intersections = Float64[]
+            for index in eachindex(boundary)
+                first_point = boundary[index]
+                last_point = boundary[index == length(boundary) ? firstindex(boundary) : index + 1]
+                y1, y2 = first_point[2], last_point[2]
+                if (y1 <= y < y2) || (y2 <= y < y1)
+                    fraction = (y - y1) / (y2 - y1)
+                    push!(intersections, first_point[1] + fraction * (last_point[1] - first_point[1]))
+                end
+            end
+            sort!(intersections)
+            for index in 1:2:(length(intersections) - 1)
+                left, right = intersections[index], intersections[index + 1]
+                right > left || continue
+                line_index += 1
+                add_item(entity, "line", [to_coordinate([left, y]), to_coordinate([right, y])];
+                    owner_id, presentation_id = presentation_id * ".fill" * string(line_index))
+                line_index <= 128 || throw(ServiceError(
+                    "RESOURCE_TOO_LARGE", "Hatch display exceeds the bounded line budget."))
+            end
+        end
+    end
+    function render_leader(entity; owner_id = entity.identity.id.value,
+        presentation_id = entity.identity.id.value)
+        length(entity.points) >= 2 || throw(ServiceError(
+            "INVALID_PROJECT", "A leader requires at least two points."))
+        rendered = display_point.(entity.points)
+        add_item(entity, "polyline", entity.points; owner_id,
+            presentation_id = presentation_id * ".shaft")
+        tip = rendered[1]
+        previous = rendered[2]
+        dx = tip[1] - previous[1]
+        dy = tip[2] - previous[2]
+        length_value = hypot(dx, dy)
+        isfinite(length_value) && length_value > 0 || throw(ServiceError(
+            "INVALID_PROJECT", "A leader requires a nonzero terminal segment."))
+        arrow_length = min(length_value * 0.25, 1.0)
+        arrow_width = arrow_length * 0.6
+        ux, uy = dx / length_value, dy / length_value
+        bx, by = tip[1] - ux * arrow_length, tip[2] - uy * arrow_length
+        px, py = -uy * arrow_width / 2, ux * arrow_width / 2
+        to_coordinate(values) = AIMORAProject.DrawingCoordinate(
+            AIMORAProject.parse_exact_decimal(string(values[1])),
+            AIMORAProject.parse_exact_decimal(string(values[2])))
+        add_item(entity, "line", [to_coordinate([bx + px, by + py]), to_coordinate(tip)];
+            owner_id, presentation_id = presentation_id * ".arrow1")
+        add_item(entity, "line", [to_coordinate([bx - px, by - py]), to_coordinate(tip)];
+            owner_id, presentation_id = presentation_id * ".arrow2")
+    end
     visible_layers = Set(layer.identity.id for layer in project.drawings.layers if layer.visible)
-    for entity in project.drawings.entities
-        entity.container == view_id && entity.layer in visible_layers || continue
-        if isnothing(entity.block_definition) && entity.kind.value == "entity.ellipse"
-            length(entity.points) == 2 || throw(ServiceError("INVALID_PROJECT", "An ellipse requires two bounding corners."))
+    function render_entity(entity; owner_id = entity.identity.id.value,
+        presentation_id = entity.identity.id.value, member_id = nothing)
+        entity.layer in visible_layers || return
+        if entity isa AIMORAProject.DrawingLabel
+            add_item(entity, "text", [entity.anchor]; text = entity.text, owner_id, presentation_id, member_id)
+            return
+        end
+        if !isnothing(entity.block_definition)
+            expanded = AIMORAProject.expand_drafting_block(project, entity;
+                maximum_entities = limits.max_semantic_ids, maximum_points = limits.max_semantic_points,
+                visible_only = true)
+            for style in expanded.styles
+                styles[style.identity.id] = style
+            end
+            for (index, member) in enumerate(expanded)
+                render_entity(member; owner_id, presentation_id = presentation_id * ".part" * string(index),
+                    member_id = member.identity.id.value)
+            end
+        elseif entity.kind.value == "entity.ellipse"
+            length(entity.points) in (2, 3) || throw(ServiceError("INVALID_PROJECT",
+                "An ellipse requires two bounding corners or a center and two axis endpoints."))
             rendered = AIMORAProject.drawing_ellipse_display_points(entity.points...)
-            add_item(entity, "polyline", entity.points; rendered_points = rendered)
+            add_item(entity, "polyline", entity.points; rendered_points = rendered,
+                ellipse_bounds = entity.points, owner_id, presentation_id, member_id)
         elseif isnothing(entity.block_definition) && entity.kind.value == "entity.arc"
             length(entity.points) == 3 || throw(ServiceError("INVALID_PROJECT", "An arc requires three ordered points."))
             rendered = AIMORAProject.drawing_arc_display_points(entity.points...)
-            add_item(entity, "polyline", entity.points; rendered_points = rendered)
+            add_item(entity, "polyline", entity.points; rendered_points = rendered, owner_id, presentation_id, member_id)
         elseif isnothing(entity.block_definition) && entity.kind.value in ("entity.line", "entity.polyline", "entity.rectangle", "entity.circle")
             kind = entity.kind.value == "entity.line" ? "line" :
                 entity.kind.value == "entity.rectangle" ? "polygon" :
                 entity.kind.value == "entity.circle" ? "circle" : "polyline"
-            add_item(entity, kind, entity.points)
+            add_item(entity, kind, entity.points; owner_id, presentation_id, member_id)
+        elseif isnothing(entity.block_definition) && entity.kind.value == "entity.dimension"
+            render_dimension(entity; owner_id, presentation_id)
+        elseif isnothing(entity.block_definition) &&
+            entity.kind.value in ("entity.radius_dimension", "entity.diameter_dimension")
+            render_radial_dimension(entity; owner_id, presentation_id,
+                diameter = entity.kind.value == "entity.diameter_dimension")
+        elseif isnothing(entity.block_definition) && entity.kind.value == "entity.angle_dimension"
+            render_angle_dimension(entity; owner_id, presentation_id)
+        elseif isnothing(entity.block_definition) && entity.kind.value == "entity.hatch"
+            render_hatch(entity; owner_id, presentation_id)
+        elseif isnothing(entity.block_definition) && entity.kind.value == "entity.leader"
+            render_leader(entity; owner_id, presentation_id)
         else
-            push!(unsupported, entity.identity.id.value)
+            push!(unsupported, owner_id)
         end
+    end
+    for entity in project.drawings.entities
+        entity.container == view_id || continue
+        render_entity(entity)
     end
     for route in project.drawings.routes
         route.view == view_id && route.layer in visible_layers || continue
@@ -116,30 +512,124 @@ function _drafting_scene(project, view_id, limits)
     end
     for projection in project.drawings.projections
         projection.view == view_id && projection.layer in visible_layers || continue
-        push!(unsupported, projection.identity.id.value)
+        semantic_projection = get(graph_projections, projection.semantic_projection, nothing)
+        if isnothing(semantic_projection)
+            push!(unsupported, projection.identity.id.value)
+            continue
+        end
+        asset = get(semantic_assets, semantic_projection.semantic_owner, nothing)
+        if isnothing(asset) || isnothing(asset.catalog)
+            push!(unsupported, projection.identity.id.value)
+            continue
+        end
+        target = asset.catalog.catalog.target
+        if !(target isa AIMORAProject.GlobalReferenceTarget)
+            push!(unsupported, projection.identity.id.value)
+            continue
+        end
+        if asset.catalog.version != v"1.0.0" ||
+            asset.catalog.content_hash.sha256 != _DRAFTING_EQUIPMENT_CATALOG_HASH ||
+            !endswith(target.id.uri, "@" * string(asset.catalog.version))
+            push!(unsupported, projection.identity.id.value)
+            continue
+        end
+        symbol_id = get(_DRAFTING_EQUIPMENT_SYMBOLS, target.id.uri, nothing)
+        if isnothing(symbol_id)
+            push!(unsupported, projection.identity.id.value)
+            continue
+        end
+        symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
+        if isnothing(symbol)
+            push!(unsupported, projection.identity.id.value)
+            continue
+        end
+        state = symbol.default_state
+        level_of_detail = "detail"
+        geometry_signature = join((symbol.id, symbol.canonical_hash, state, level_of_detail), "\0")
+        geometry_key = get(symbol_geometry_ids, geometry_signature, UInt64(0))
+        if geometry_key == 0
+            geometry_key = parse(UInt64, bytes2hex(SHA.sha256(codeunits(geometry_signature)))[1:16]; base = 16)
+            geometry_key == 0 && (geometry_key = 1)
+            owner = get(geometry_signatures, geometry_key, geometry_signature)
+            owner == geometry_signature || throw(ServiceError(
+                "INTERNAL_ERROR", "Semantic symbol geometry identity collision."))
+            geometry_signatures[geometry_key] = geometry_signature
+            geometry, _ = _drawing_symbol_geometry(symbol, state, level_of_detail, geometry_key)
+            push!(symbol_geometries, geometry)
+            symbol_geometry_ids[geometry_signature] = geometry_key
+        end
+        presentation_id = projection.identity.id.value
+        scene_id = string(parse(UInt64, bytes2hex(SHA.sha256(codeunits(presentation_id)))[1:16]; base = 16))
+        scene_id != "0" && !(scene_id in item_ids) || throw(ServiceError(
+            "INTERNAL_ERROR", "Semantic symbol display identity collision."))
+        push!(item_ids, scene_id)
+        push!(symbol_instances, Dict{String,Any}(
+            "item_id" => scene_id, "owner_id" => asset.identity.id.value,
+            "projection_id" => presentation_id, "geometry_id" => string(geometry_key),
+            "transform" => _drawing_symbol_projection_matrix(
+                projection, AIMORASymbols.select_variant(symbol; state, level_of_detail))))
     end
     length(items) + length(unsupported) <= limits.max_semantic_ids ||
         throw(ServiceError("RESOURCE_TOO_LARGE", "The drawing display item budget was exceeded."))
+    length(items) + length(unsupported) + length(symbol_instances) <= limits.max_semantic_ids ||
+        throw(ServiceError("RESOURCE_TOO_LARGE", "The semantic symbol display item budget was exceeded."))
     sort!(items; by = item -> item["owner_id"])
-    return Dict("items" => items, "unsupported_owner_ids" => sort!(unsupported))
+    return Dict("items" => items, "unsupported_owner_ids" => sort!(unsupported),
+        "symbol_geometries" => symbol_geometries, "symbol_instances" => symbol_instances)
+end
+
+function _drafting_layer_descriptions(project, view_id, limits)
+    view = AIMORAProject.drawing_record(project.drawings, view_id)
+    layers = [Dict("id" => layer.identity.id.value, "name" => layer.name,
+        "visible" => layer.visible, "printable" => layer.printable)
+        for layer in project.drawings.layers if layer.document == view.document]
+    length(layers) <= limits.max_semantic_ids || throw(ServiceError(
+        "RESOURCE_TOO_LARGE", "Drawing layer metadata exceeds the session item budget."))
+    return layers
+end
+
+function _drafting_link_descriptions(project, view_id, limits)
+    view = AIMORAProject.drawing_record(project.drawings, view_id)
+    rows = Dict{String,Any}[]
+    for link in project.drawings.links
+        link.document == view.document || continue
+        length(rows) < limits.max_semantic_ids || throw(ServiceError(
+            "RESOURCE_TOO_LARGE", "Drawing link count exceeds the semantic identity budget."))
+        push!(rows, Dict("id" => link.identity.id.value, "owner_id" => link.owner.value,
+            "target" => link.target))
+    end
+    return rows
 end
 
 function _drafting_description(session::DraftingSession)
-    view = AIMORAProject.drawing_record(session.revision.project.drawings, session.view)
-    layers = [Dict("id" => layer.identity.id.value, "name" => layer.name,
-        "visible" => layer.visible, "printable" => layer.printable)
-        for layer in session.revision.project.drawings.layers if layer.document == view.document]
-    return _bounded_drafting_response(session, Dict{String,Any}(
+    layers = _drafting_layer_descriptions(session.revision.project, session.view, session.limits)
+    description = Dict{String,Any}(
         "drawing_layers" => layers,
+        "drawing_blocks" => _drafting_block_descriptions(session.revision.project, session.view, session.limits),
+        "drawing_groups" => _drafting_group_descriptions(session.revision.project, session.view, session.limits),
+        "drawing_selection_sets" => _drafting_selection_set_descriptions(session.revision.project, session.view, session.limits),
+        "drawing_links" => _drafting_link_descriptions(session.revision.project, session.view, session.limits),
         "revision" => drafting_revision(session),
         "modified" => session.revision.resolved_hash != session.saved_resolved_hash,
         "drawing_view_id" => session.view.value,
         "drawing_layer_id" => session.layer.value,
-        "edit_operations" => ["draw.line", "draw.polyline", "draw.rectangle", "draw.text", "draw.circle", "draw.arc", "draw.ellipse", "modify.move", "modify.copy", "modify.scale", "modify.erase", "modify.mirror_horizontal", "modify.mirror_vertical", "modify.rotate_quarter", "modify.align_anchor_x", "modify.align_anchor_y", "modify.distribute_anchor_x", "modify.distribute_anchor_y", "modify.text", "modify.explode_paths", "modify.join_lines", "layer.create", "layer.update", "modify.layer", "edit.undo", "edit.redo"],
+        "edit_operations" => ["draw.line", "draw.polyline", "draw.rectangle", "draw.text", "cross_reference.update", "cross_reference.detach", "draw.circle", "draw.arc", "draw.ellipse", "draw.dimension", "draw.radius_dimension", "draw.diameter_dimension", "draw.angle_dimension", "draw.leader", "draw.hatch", "draw.table", "modify.move", "modify.copy", "modify.scale", "modify.rotate", "modify.erase", "modify.mirror_horizontal", "modify.mirror_vertical", "modify.rotate_quarter", "modify.align_anchor_x", "modify.align_anchor_y", "modify.distribute_anchor_x", "modify.distribute_anchor_y", "modify.text", "modify.explode_paths", "modify.join_lines", "layer.create", "layer.update", "layer.delete", "modify.layer", "modify.appearance", "modify.break_at_point", "modify.trim", "modify.reverse_path", "edit.undo", "edit.redo"],
         "can_undo" => !isempty(session.history.undo),
         "can_redo" => !isempty(session.history.redo),
         "drawing_scene" => _drafting_scene(session.revision.project, session.view, session.limits),
-    ))
+    )
+    append!(description["edit_operations"], ["clipboard.copy", "clipboard.cut", "clipboard.paste"])
+    append!(description["edit_operations"], ["block.create", "block.insert", "block.explode"])
+    append!(description["edit_operations"], ["block.rename", "block.delete"])
+    push!(description["edit_operations"], "block.rebase")
+    push!(description["edit_operations"], "block.add")
+    push!(description["edit_operations"], "block.remove")
+    append!(description["edit_operations"], ["group.create", "group.rename", "group.ungroup"])
+    append!(description["edit_operations"], ["selection_set.create", "selection_set.rename", "selection_set.delete", "selection_set.apply"])
+    append!(description["edit_operations"], ["measure.distance", "measure.area"])
+    append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
+    append!(description["edit_operations"], ["modify.link", "modify.unlink"])
+    return _bounded_drafting_response(session, description)
 end
 
 function _save_drafting_session!(state, project_id, session, registered_path, parameters)
@@ -158,7 +648,8 @@ function _save_drafting_session!(state, project_id, session, registered_path, pa
         max_document_bytes = session.limits.max_project_bytes)
     saved = try
         AIMORAProject.save_project(path, session.revision.project; overwrite = true, policy,
-            expected_source = AIMORAProject.ContentDigest(record.sha256))
+            expected_source = AIMORAProject.ContentDigest(record.sha256),
+            expected_project = session.saved_resolved_hash)
     catch error
         if error isa AIMORAProject.SemanticValidationError
             code = error.code == :project_source_conflict ? "REVISION_CONFLICT" : "SEMANTIC_EDIT_REJECTED"
@@ -291,7 +782,224 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
-    if operation in ("layer.create", "layer.update", "modify.layer")
+    merge_adjacent = get(request["attributes"], "merge_adjacent_vertices", false)
+    merge_adjacent isa Bool || throw(ServiceError("INVALID_REQUEST", "Vertex merging must be a boolean."))
+    if operation == "modify.move" && length(selection) == 1 &&
+        !any(key -> haskey(request["attributes"], key),
+            ("endpoint_index", "path_vertex_index", "path_segment_index",
+             "path_vertex_remove_index", "path_segment_move_index", "ellipse_axis_index", "arc_point_index"))
+        selected = only(selection)
+        semantic_projections = Set(projection.identity.id for projection in project.graphs.view_projections
+            if projection.semantic_owner == selected)
+        projections = [projection for projection in project.drawings.projections
+            if projection.view == session.view &&
+               (projection.identity.id == selected || projection.semantic_projection in semantic_projections)]
+        if !isempty(projections)
+            length(projections) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+                "Choose one explicit projection; this asset has multiple representations in the active view."))
+            length(points) == 2 || throw(ServiceError("INVALID_REQUEST",
+                "Projection movement requires an origin and destination."))
+            return AIMORAProject.plan_projection_edit(project, action, only(projections), points[1], points[2])
+        end
+    end
+    if operation == "modify.move" && length(selection) == 1
+        route_index = findfirst(route -> route.identity.id == only(selection) &&
+            !isnothing(route.semantic_connection), project.drawings.routes)
+        if !isnothing(route_index)
+            route_grips = (("path_vertex_index", :move), ("path_segment_index", :insert),
+                ("path_segment_move_index", :segment),
+                ("path_vertex_remove_index", :remove))
+            selected_grips = [(key, kind) for (key, kind) in route_grips
+                if haskey(request["attributes"], key)]
+            length(selected_grips) == 1 && length(points) == 2 &&
+                !any(key -> haskey(request["attributes"], key),
+                    ("endpoint_index", "ellipse_axis_index", "arc_point_index")) ||
+                throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+                    "Connection endpoints remain attached. Choose one intermediate bend or segment grip."))
+            key, kind = only(selected_grips)
+            index_text = _required_string(request["attributes"], key; maximum_bytes = 8)
+            index = tryparse(Int, index_text)
+            isnothing(index) && throw(ServiceError("INVALID_REQUEST", "Route grip index must be an integer."))
+            return AIMORAProject.plan_conductor_route_grip(project, action, session.view,
+                only(selection), kind, index, points[2], points[1]; merge_adjacent)
+        end
+    end
+    active_view = AIMORAProject.drawing_record(project.drawings, session.view)
+    same_document_block_member(owner) = any(block ->
+        block.identity.id == owner && block.document == active_view.document, project.drawings.blocks)
+    if operation == "block.add"
+        length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Adding block members requires one source base point."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        name = _required_string(request["attributes"], "block_name"; maximum_bytes = 1024)
+        matches = [block for block in project.drawings.blocks if block.document == view.document && lowercase(block.name) == lowercase(name)]
+        length(matches) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose one existing block in this document."))
+        return AIMORAProject.plan_drafting_block_addition(project, action, session.view,
+            only(matches).identity.id, selection, only(points))
+    end
+    if operation == "block.remove"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Removing block members does not accept points."))
+        instance_text = _required_string(request["attributes"], "block_instance_id"; maximum_bytes = 1024)
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        name = _required_string(request["attributes"], "block_name"; maximum_bytes = 1024)
+        matches = [block for block in project.drawings.blocks if block.document == view.document && lowercase(block.name) == lowercase(name)]
+        length(matches) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose one existing block in this document."))
+        return AIMORAProject.plan_drafting_block_member_removal(project, action, session.view,
+            only(matches).identity.id, selection, AIMORAProject.ProjectId(instance_text))
+    end
+    if operation == "group.create"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Grouping does not accept points."))
+        name = _required_string(request["attributes"], "group_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_group_creation(project, action, session.view, selection, name)
+    end
+    if operation == "group.ungroup"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Ungrouping does not accept points."))
+        name = _required_string(request["attributes"], "group_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_group_ungroup(project, action, session.view, name)
+    end
+    if operation == "group.rename"
+        isempty(selection) && isempty(points) || throw(ServiceError(
+            "INVALID_REQUEST", "Group renaming does not accept selected objects or points."))
+        name = _required_string(request["attributes"], "group_name"; maximum_bytes = 1024)
+        replacement = _required_string(request["attributes"], "new_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_group_rename(project, action, session.view, name, replacement)
+    end
+    if operation == "selection_set.create"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Selection-set creation does not accept points."))
+        name = _required_string(request["attributes"], "selection_set_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_selection_set_creation(project, action, session.view, selection, name)
+    end
+    if operation == "selection_set.delete"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Selection-set deletion does not accept points."))
+        name = _required_string(request["attributes"], "selection_set_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_selection_set_deletion(project, action, session.view, name)
+    end
+    if operation == "selection_set.rename"
+        isempty(selection) && isempty(points) || throw(ServiceError(
+            "INVALID_REQUEST", "Selection-set renaming does not accept selected objects or points."))
+        name = _required_string(request["attributes"], "selection_set_name"; maximum_bytes = 1024)
+        replacement = _required_string(request["attributes"], "new_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_selection_set_rename(
+            project, action, session.view, name, replacement)
+    end
+    if operation in ("modify.scale", "modify.rotate", "modify.rotate_quarter", "modify.mirror_horizontal", "modify.mirror_vertical") &&
+        any(id -> begin
+            record = AIMORAProject.drawing_record(project.drawings, id)
+            record isa AIMORAProject.DrawingEntity && !isnothing(record.block_definition)
+        end, selection)
+        return _plan_block_aware_transform(session, request, action, points, selection)
+    end
+    if operation in ("block.rename", "block.delete", "block.rebase")
+        isempty(selection) && length(points) == (operation == "block.rebase" ? 1 : 0) ||
+            throw(ServiceError("INVALID_REQUEST", "Block management accepts no selected objects; rebasing requires one new base point."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        name = _required_string(request["attributes"], "block_name"; maximum_bytes = 1024)
+        matches = [block for block in project.drawings.blocks if block.document == view.document && lowercase(block.name) == lowercase(name)]
+        length(matches) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose one existing block in this document."))
+        block = only(matches)
+        if operation == "block.rebase"
+            return AIMORAProject.plan_drafting_block_rebase(project, action, session.view, block.identity.id, only(points))
+        end
+        if operation == "block.delete"
+            return AIMORAProject.plan_drafting_block_deletion(project, action, session.view, block.identity.id)
+        end
+        replacement = _required_string(request["attributes"], "new_name"; maximum_bytes = 1024)
+        return AIMORAProject.plan_drafting_block_rename(project, action, session.view, block.identity.id, replacement)
+    end
+    if operation in ("block.create", "block.insert", "block.explode")
+        if operation == "block.explode"
+            isempty(points) || throw(ServiceError("INVALID_REQUEST", "Block explosion does not accept points."))
+            return AIMORAProject.plan_drafting_block_explosion(project, action, session.view, selection)
+        end
+        length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "A block requires one base or insertion point."))
+        name = _required_string(request["attributes"], "block_name"; maximum_bytes = 1024)
+        if operation == "block.create"
+            return AIMORAProject.plan_drafting_block_creation(project, action, session.view, selection, name, only(points))
+        end
+        isempty(selection) || throw(ServiceError("INVALID_REQUEST", "Block insertion does not accept selected objects."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        blocks = [block for block in project.drawings.blocks if block.document == view.document && lowercase(block.name) == lowercase(name)]
+        length(blocks) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose one existing block in this document."))
+        return AIMORAProject.plan_drafting_block_insertion(project, action, session.view, session.layer,
+            only(blocks).identity.id, only(points))
+    end
+    if operation == "clipboard.paste"
+        isempty(selection) && length(points) == 1 || throw(ServiceError(
+            "INVALID_REQUEST", "Paste requires one insertion point and no selected owners."))
+        text = _required_string(request["attributes"], "clipboard_json";
+            maximum_bytes = min(1_048_576, session.limits.max_control_frame_bytes - 1024))
+        clipboard = try
+            _decode_drafting_clipboard_json(text)
+        catch error
+            error isa InterruptException && rethrow()
+            throw(ServiceError("SEMANTIC_EDIT_REJECTED", "The clipboard is not a supported bounded drafting fragment."))
+        end
+        return AIMORAProject.plan_drafting_paste(project, action, session.view, clipboard, only(points))
+    elseif operation == "clipboard.cut"
+        length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Cut requires one clipboard base point."))
+        # The commit boundary captures and validates every selected record first.
+        return AIMORAProject.plan_drafting_edit(project, action; removals = selection)
+    end
+    if operation == "modify.reverse_path"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Path reversal does not accept drawing points."))
+        return AIMORAProject.plan_drafting_path_reversal(project, action, session.view, selection)
+    end
+    if operation == "modify.break_at_point"
+        length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Split at point requires one exact point."))
+        return AIMORAProject.plan_drafting_line_split(project, action, session.view, selection, only(points))
+    end
+    if operation == "modify.trim"
+        length(points) == 2 || throw(ServiceError("INVALID_REQUEST", "Trim requires a cut and a retained-side point."))
+        return AIMORAProject.plan_drafting_line_trim(project, action, session.view, selection,
+            points[1], points[2])
+    end
+    if operation == "modify.extend"
+        length(points) == 2 || throw(ServiceError("INVALID_REQUEST", "Extend requires an endpoint and a source-side point."))
+        return AIMORAProject.plan_drafting_line_extend(project, action, session.view, selection,
+            points[1], points[2])
+    end
+    if operation == "modify.offset_through"
+        length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Offset Through Point requires one exact point."))
+        return AIMORAProject.plan_drafting_line_offset_through(project, action, session.view,
+            selection, only(points))
+    end
+    if operation in ("modify.link", "modify.unlink")
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Link edits do not accept drawing points."))
+        target = operation == "modify.link" ?
+            _required_string(request["attributes"], "target"; maximum_bytes = 2048) : nothing
+        return AIMORAProject.plan_drafting_link_update(project, action, session.view, selection,
+            target)
+    end
+    if operation == "modify.appearance"
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Appearance edits do not accept drawing points."))
+        attributes = request["attributes"]
+        color = haskey(attributes, "stroke_color") ? _required_string(attributes, "stroke_color"; maximum_bytes = 7) : nothing
+        pattern = haskey(attributes, "stroke_pattern") ? _required_string(attributes, "stroke_pattern"; maximum_bytes = 16) : nothing
+        width = haskey(attributes, "stroke_width") ?
+            AIMORAProject.parse_exact_decimal(_required_string(attributes, "stroke_width"; maximum_bytes = 4096)) : nothing
+        plot_width = haskey(attributes, "plot_lineweight") ?
+            AIMORAProject.parse_exact_decimal(_required_string(attributes, "plot_lineweight"; maximum_bytes = 4096)) : nothing
+        font_family = haskey(attributes, "font_family") ? _required_string(attributes, "font_family"; maximum_bytes = 256) : nothing
+        font_point_size = haskey(attributes, "font_point_size") ?
+            AIMORAProject.parse_exact_decimal(_required_string(attributes, "font_point_size"; maximum_bytes = 4096)) : nothing
+        paragraph_width = haskey(attributes, "paragraph_width") ?
+            AIMORAProject.parse_exact_decimal(_required_string(attributes, "paragraph_width"; maximum_bytes = 4096)) : nothing
+        for key in ("font_bold", "font_italic")
+            !haskey(attributes, key) || attributes[key] isa Bool ||
+                throw(ServiceError("INVALID_REQUEST", "Font emphasis must be Boolean."))
+        end
+        return AIMORAProject.plan_drafting_appearance(project, action, session.view, selection, color, pattern;
+            width, plot_width, font_family, font_point_size, font_bold = get(attributes, "font_bold", nothing),
+            font_italic = get(attributes, "font_italic", nothing), paragraph_width)
+    end
+    drawing_layer = session.layer
+    if startswith(operation, "draw.") && haskey(request["attributes"], "layer_id")
+        drawing_layer = AIMORAProject.ProjectId(_required_string(request["attributes"], "layer_id"; maximum_bytes = 1024))
+        layer = AIMORAProject.drawing_record(project.drawings, drawing_layer)
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        layer isa AIMORAProject.DrawingLayer && layer.document == view.document && layer.visible ||
+            throw(ServiceError("SEMANTIC_EDIT_REJECTED", "New objects require a visible layer in the active drawing document."))
+    end
+    if operation in ("layer.create", "layer.update", "layer.delete", "modify.layer")
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Layer edits do not accept drawing points."))
         attributes = request["attributes"]
         if operation == "modify.layer"
@@ -299,6 +1007,11 @@ function _drafting_plan(session::DraftingSession, request)
             return AIMORAProject.plan_drafting_layer_assignment(project, action, session.view, selection, layer_id)
         end
         isempty(selection) || throw(ServiceError("INVALID_REQUEST", "Layer definitions do not accept selected objects."))
+        if operation == "layer.delete"
+            layer_id = AIMORAProject.ProjectId(_required_string(attributes, "layer_id"; maximum_bytes = 1024))
+            layer_id != session.layer || throw(ServiceError("SEMANTIC_EDIT_REJECTED", "The current drawing layer cannot be deleted."))
+            return AIMORAProject.plan_drafting_layer_deletion(project, action, session.view, layer_id)
+        end
         name = _required_string(attributes, "name"; maximum_bytes = 1024)
         visible = get(attributes, "visible", true)
         printable = get(attributes, "printable", true)
@@ -316,6 +1029,13 @@ function _drafting_plan(session::DraftingSession, request)
         isempty(history) && throw(ServiceError("DRAFTING_HISTORY_EMPTY", "No retained drawing edit is available."))
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
+        if length(commands) == 1
+            patch = only(commands).patch
+            if patch isa AIMORAProject.ReplaceDrawingRecordPatch &&
+                patch.record isa AIMORAProject.DrawingProjection
+                return AIMORAProject.plan_projection_edit(project, action, patch.record)
+            end
+        end
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
     if operation in ("modify.explode_paths", "modify.join_lines")
@@ -354,7 +1074,7 @@ function _drafting_plan(session::DraftingSession, request)
             record = AIMORAProject.drawing_record(project.drawings, id)
             record_view = record isa AIMORAProject.DrawingEntity ? record.container :
                 record isa Union{AIMORAProject.DrawingRoute,AIMORAProject.DrawingLabel} ? record.view : nothing
-            record_view == session.view || throw(ServiceError(
+            (record_view == session.view || same_document_block_member(record_view)) || throw(ServiceError(
                 "INVALID_REQUEST", "Transform targets must belong to the active drawing view."))
         end
         if operation == "modify.rotate_quarter"
@@ -370,7 +1090,7 @@ function _drafting_plan(session::DraftingSession, request)
         view = AIMORAProject.drawing_record(project.drawings, session.view)
         return AIMORAProject.plan_drafting_ellipse(project, action,
             AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".entity")),
-            session.view, session.layer, points[1], points[2], view.provenance)
+            session.view, drawing_layer, points[1], points[2], view.provenance)
     end
     if operation == "draw.arc"
         isempty(selection) && length(points) == 3 || throw(ServiceError(
@@ -378,7 +1098,251 @@ function _drafting_plan(session::DraftingSession, request)
         view = AIMORAProject.drawing_record(project.drawings, session.view)
         return AIMORAProject.plan_drafting_arc(project, action,
             AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".entity")),
-            session.view, session.layer, points[1], points[2], points[3], view.provenance)
+            session.view, drawing_layer, points[1], points[2], points[3], view.provenance)
+    end
+    if operation == "draw.dimension"
+        isempty(selection) && length(points) == 3 || throw(ServiceError(
+            "INVALID_REQUEST", "A dimension requires two extension origins, one offset point, and no selected owners."))
+        first_point, second_point, offset_point = points
+        display_exact(value) = Float64(BigFloat(value.numerator) / BigFloat(value.denominator))
+        dx = display_exact(AIMORAProject.exact_rational(second_point.x) -
+            AIMORAProject.exact_rational(first_point.x))
+        dy = display_exact(AIMORAProject.exact_rational(second_point.y) -
+            AIMORAProject.exact_rational(first_point.y))
+        length_value = hypot(dx, dy)
+        isfinite(length_value) && length_value > 0 || throw(ServiceError(
+            "INVALID_REQUEST", "Dimension extension origins must be distinct."))
+        offset = ((display_exact(AIMORAProject.exact_rational(offset_point.x) -
+            AIMORAProject.exact_rational(first_point.x)) * -dy) +
+            (display_exact(AIMORAProject.exact_rational(offset_point.y) -
+                AIMORAProject.exact_rational(first_point.y)) * dx)) / length_value
+        isfinite(offset) && abs(offset) > 1.0e-12 || throw(ServiceError(
+            "INVALID_REQUEST", "Dimension offset must be nonzero."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        dimension = AIMORAProject.DrawingEntity(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".dimension")),
+            session.view, drawing_layer, AIMORAProject.ProjectId("entity.dimension"), points,
+            view.provenance)
+        return AIMORAProject.plan_drafting_edit(project, action; additions = [dimension])
+    end
+    if operation in ("draw.radius_dimension", "draw.diameter_dimension")
+        isempty(selection) && length(points) == 2 || throw(ServiceError(
+            "INVALID_REQUEST", "A radial dimension requires a center, circumference point, and no selected owners."))
+        points[1] != points[2] || throw(ServiceError(
+            "INVALID_REQUEST", "A radial dimension requires distinct points."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        radial = AIMORAProject.DrawingEntity(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".dimension")),
+            session.view, drawing_layer,
+            AIMORAProject.ProjectId(operation == "draw.radius_dimension" ?
+                "entity.radius_dimension" : "entity.diameter_dimension"),
+            points, view.provenance)
+        return AIMORAProject.plan_drafting_edit(project, action; additions = [radial])
+    end
+    if operation == "draw.angle_dimension"
+        isempty(selection) && length(points) == 3 || throw(ServiceError(
+            "INVALID_REQUEST", "An angular dimension requires a vertex, two ray points, and no selected owners."))
+        vertex, first_ray, second_ray = points
+        first_x = AIMORAProject.exact_rational(first_ray.x) - AIMORAProject.exact_rational(vertex.x)
+        first_y = AIMORAProject.exact_rational(first_ray.y) - AIMORAProject.exact_rational(vertex.y)
+        second_x = AIMORAProject.exact_rational(second_ray.x) - AIMORAProject.exact_rational(vertex.x)
+        second_y = AIMORAProject.exact_rational(second_ray.y) - AIMORAProject.exact_rational(vertex.y)
+        (first_x != 0 || first_y != 0) && (second_x != 0 || second_y != 0) ||
+            throw(ServiceError("INVALID_REQUEST", "Angular dimension rays must have nonzero length."))
+        first_x * second_y != first_y * second_x || throw(ServiceError(
+            "INVALID_REQUEST", "Angular dimension rays must not be collinear."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        angular = AIMORAProject.DrawingEntity(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".dimension")),
+            session.view, drawing_layer, AIMORAProject.ProjectId("entity.angle_dimension"),
+            points, view.provenance)
+        return AIMORAProject.plan_drafting_edit(project, action; additions = [angular])
+    end
+    if operation == "draw.hatch"
+        isempty(selection) && length(points) >= 3 || throw(ServiceError(
+            "INVALID_REQUEST", "A hatch requires at least three boundary points and no selected owners."))
+        AIMORAProject.measure_drafting_area(points)
+        any(point -> point != first(points), points) || throw(ServiceError(
+            "INVALID_REQUEST", "A hatch boundary must have nonzero extent."))
+        all(index -> points[index] != points[index + 1], 1:(length(points) - 1)) ||
+            throw(ServiceError("INVALID_REQUEST", "Hatch boundary segments must have nonzero extent."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        hatch = AIMORAProject.DrawingEntity(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".hatch")),
+            session.view, drawing_layer, AIMORAProject.ProjectId("entity.hatch"), points,
+            view.provenance)
+        return AIMORAProject.plan_drafting_edit(project, action; additions = [hatch])
+    end
+    if operation == "draw.leader"
+        isempty(selection) && length(points) >= 2 || throw(ServiceError(
+            "INVALID_REQUEST", "A leader requires at least two points and no selected owners."))
+        any(point -> point != first(points), points) || throw(ServiceError(
+            "INVALID_REQUEST", "Leader geometry must have nonzero extent."))
+        all(index -> points[index] != points[index + 1], 1:(length(points) - 1)) ||
+            throw(ServiceError("INVALID_REQUEST", "Leader segments must have nonzero extent."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        leader = AIMORAProject.DrawingEntity(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".leader")),
+            session.view, drawing_layer, AIMORAProject.ProjectId("entity.leader"), points,
+            view.provenance)
+        annotation = _required_string(request["attributes"], "text"; maximum_bytes = 65536)
+        any(character -> character in ('\n', '\r'), annotation) && throw(ServiceError(
+            "INVALID_REQUEST", "Leader annotation must be a single line of text."))
+        label = AIMORAProject.DrawingLabel(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".annotation")),
+            session.view, drawing_layer, last(points), annotation, view.provenance)
+        return AIMORAProject.plan_drafting_edit(project, action;
+            additions = AIMORAProject.CanonicalDrawingRecord[leader, label])
+    end
+    if operation == "draw.table"
+        isempty(selection) && length(points) == 1 || throw(ServiceError(
+            "INVALID_REQUEST", "A table requires one insertion point and no selected owners."))
+        raw_rows = get(request["attributes"], "rows", nothing)
+        raw_rows isa AbstractVector && !isempty(raw_rows) ||
+            throw(ServiceError("INVALID_REQUEST", "A table requires at least one row of cells."))
+        length(raw_rows) <= 64 || throw(ServiceError(
+            "RESOURCE_TOO_LARGE", "A table is limited to 64 rows."))
+        rows = Vector{String}[]
+        column_count = nothing
+        for raw_row in raw_rows
+            raw_row isa AbstractVector && !isempty(raw_row) || throw(ServiceError(
+                "INVALID_REQUEST", "Every table row must contain at least one cell."))
+            isnothing(column_count) ? (column_count = length(raw_row)) :
+                length(raw_row) == column_count || throw(ServiceError(
+                    "INVALID_REQUEST", "Table rows must have the same number of cells."))
+            length(raw_row) <= 16 || throw(ServiceError(
+                "RESOURCE_TOO_LARGE", "A table is limited to 16 columns."))
+            row = String[]
+            for raw_cell in raw_row
+                raw_cell isa AbstractString || throw(ServiceError(
+                    "INVALID_REQUEST", "Table cells must contain text."))
+                cell = String(raw_cell)
+                ncodeunits(cell) <= 1024 && !any(character -> character in ('\n', '\r'), cell) ||
+                    throw(ServiceError("INVALID_REQUEST", "Table cells must be single-line text within 1024 bytes."))
+                push!(row, cell)
+            end
+            push!(rows, row)
+        end
+        width = try
+            AIMORAProject.parse_exact_decimal(_required_string(
+                request["attributes"], "cell_width"; maximum_bytes = 4096))
+        catch error
+            error isa ServiceError && rethrow()
+            throw(ServiceError("INVALID_REQUEST", "Table cell width must be a finite decimal."))
+        end
+        height = try
+            AIMORAProject.parse_exact_decimal(_required_string(
+                request["attributes"], "cell_height"; maximum_bytes = 4096))
+        catch error
+            error isa ServiceError && rethrow()
+            throw(ServiceError("INVALID_REQUEST", "Table cell height must be a finite decimal."))
+        end
+        width_exact = AIMORAProject.exact_rational(width)
+        height_exact = AIMORAProject.exact_rational(height)
+        exact_zero = AIMORAProject.ExactRational(0)
+        exact_limit = AIMORAProject.ExactRational(100_000)
+        exact_zero < width_exact && exact_zero < height_exact ||
+            throw(ServiceError("INVALID_REQUEST", "Table cell dimensions must be positive."))
+        width_exact <= exact_limit && height_exact <= exact_limit ||
+            throw(ServiceError("RESOURCE_TOO_LARGE", "Table cell dimensions exceed the drawing range."))
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        row_count = length(rows)
+        column_count = something(column_count)
+        (row_count + 1) * (column_count + 1) <= session.limits.max_semantic_ids ||
+            throw(ServiceError("RESOURCE_TOO_LARGE", "The table grid exceeds the drawing item budget."))
+        function table_coordinate(column_index, row_index)
+            x_offset = AIMORAProject.ExactDecimal(width.coefficient * column_index, width.exponent)
+            y_offset = AIMORAProject.ExactDecimal(-height.coefficient * row_index, height.exponent)
+            return AIMORAProject.DrawingCoordinate(
+                AIMORAProject._drafting_coordinate_sum(only(points).x, x_offset),
+                AIMORAProject._drafting_coordinate_sum(only(points).y, y_offset))
+        end
+        additions = AIMORAProject.CanonicalDrawingRecord[]
+        members = AIMORAProject.ProjectId[]
+        grid_line_count = row_count + column_count + 2
+        grid_line_count + row_count * column_count + 1 <= session.limits.max_semantic_ids ||
+            throw(ServiceError("RESOURCE_TOO_LARGE", "The table exceeds the drawing item budget."))
+        for row_index in 0:row_count
+            id = AIMORAProject.ProjectId(action.value * ".table.row" * string(row_index))
+            push!(additions, AIMORAProject.DrawingEntity(
+                AIMORAProject.ObjectIdentity(id), session.view, drawing_layer,
+                AIMORAProject.ProjectId("entity.line"),
+                [table_coordinate(0, row_index), table_coordinate(column_count, row_index)],
+                view.provenance))
+            push!(members, id)
+        end
+        for column_index in 0:column_count
+            id = AIMORAProject.ProjectId(action.value * ".table.column" * string(column_index))
+            push!(additions, AIMORAProject.DrawingEntity(
+                AIMORAProject.ObjectIdentity(id), session.view, drawing_layer,
+                AIMORAProject.ProjectId("entity.line"),
+                [table_coordinate(column_index, 0), table_coordinate(column_index, row_count)],
+                view.provenance))
+            push!(members, id)
+        end
+        x_padding = AIMORAProject.ExactDecimal(width.coefficient, width.exponent - 1)
+        y_padding = AIMORAProject.ExactDecimal(height.coefficient, height.exponent - 1)
+        for row_index in 1:row_count, column_index in 1:column_count
+            text = rows[row_index][column_index]
+            isempty(strip(text)) && continue
+            origin = table_coordinate(column_index - 1, row_index - 1)
+            anchor = AIMORAProject.DrawingCoordinate(
+                AIMORAProject._drafting_coordinate_sum(origin.x, x_padding),
+                AIMORAProject._drafting_coordinate_sum(origin.y,
+                    AIMORAProject.ExactDecimal(-y_padding.coefficient, y_padding.exponent)))
+            id = AIMORAProject.ProjectId(action.value * ".table.cell.r" *
+                string(row_index) * ".c" * string(column_index))
+            push!(additions, AIMORAProject.DrawingLabel(
+                AIMORAProject.ObjectIdentity(id), session.view, drawing_layer, anchor,
+                text, view.provenance))
+            push!(members, id)
+        end
+        group_name = "Table " * action.value
+        any(group -> group.view == session.view &&
+            lowercase(group.name) == lowercase(group_name), project.drawings.groups) &&
+            throw(ServiceError("INVALID_REQUEST", "A table with this transaction identity already exists."))
+        group = AIMORAProject.DrawingGroup(
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".table.group")),
+            session.view, group_name, members, view.provenance)
+        push!(additions, group)
+        return AIMORAProject.plan_drafting_edit(project, action; additions,
+            allow_group_changes = true)
+    end
+    if operation == "cross_reference.update"
+        length(selection) == 1 && length(points) == 1 || throw(ServiceError(
+            "INVALID_REQUEST", "Associative annotation requires one semantic owner and one anchor point."))
+        attributes = request["attributes"]
+        text = _required_string(attributes, "text"; maximum_bytes = 65536)
+        field = _required_string(attributes, "bound_field"; maximum_bytes = 256)
+        owner = only(selection)
+        matching_label = nothing
+        for candidate in project.drawings.labels
+            candidate.view == session.view && candidate.bound_owner == owner &&
+                candidate.bound_field == field || continue
+            isnothing(matching_label) || throw(ServiceError(
+                "INVALID_PROJECT", "The active view contains duplicate labels for this semantic field."))
+            matching_label = candidate
+        end
+        identity = isnothing(matching_label) ?
+            AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".cross_reference")) :
+            matching_label.identity
+        view = AIMORAProject.drawing_record(project.drawings, session.view)
+        label = AIMORAProject.DrawingLabel(
+            identity,
+            session.view,
+            drawing_layer,
+            only(points),
+            text,
+            view.provenance;
+            bound_owner = owner,
+            bound_field = field,
+        )
+        return AIMORAProject.plan_cross_reference_label(project, action, label)
+    end
+    if operation == "cross_reference.detach"
+        length(selection) == 1 && isempty(points) || throw(ServiceError(
+            "INVALID_REQUEST", "Detaching an associative annotation requires one selected label and no points."))
+        return AIMORAProject.plan_cross_reference_detachment(project, action, only(selection))
     end
     if operation == "draw.text"
         isempty(selection) || throw(ServiceError("INVALID_REQUEST", "New text does not accept selected labels."))
@@ -386,8 +1350,15 @@ function _drafting_plan(session::DraftingSession, request)
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Text replacement does not move label anchors."))
         for id in selection
             record = AIMORAProject.drawing_record(project.drawings, id)
-            record isa AIMORAProject.DrawingLabel && record.view == session.view || throw(ServiceError(
+            record isa AIMORAProject.DrawingLabel || throw(ServiceError(
                 "INVALID_REQUEST", "Select drafting labels in the active view only."))
+            active_view = AIMORAProject.drawing_record(project.drawings, session.view)
+            owner = AIMORAProject.drawing_record(project.drawings, record.view)
+            direct_view_label = record.view == session.view
+            block_label = owner isa AIMORAProject.DrawingBlockDefinition &&
+                owner.document == active_view.document
+            direct_view_label || block_label || throw(ServiceError(
+                "INVALID_REQUEST", "Select drafting labels in the active drawing document."))
         end
         text = _required_string(request["attributes"], "text"; maximum_bytes = 65536)
         return AIMORAProject.plan_drafting_text_replacement(project, action, selection, text)
@@ -397,13 +1368,13 @@ function _drafting_plan(session::DraftingSession, request)
             "INVALID_REQUEST", "Text requires one insertion point and no selected owners.",
         ))
         text = _required_string(request["attributes"], "text"; maximum_bytes = 65536)
-        any(character -> character in ('\n', '\r'), text) && throw(ServiceError(
-            "INVALID_REQUEST", "This text command accepts one line of text.",
+        any(character -> character in ('\r', '\0'), text) && throw(ServiceError(
+            "INVALID_REQUEST", "Text requires LF line breaks and must not contain NUL.",
         ))
         view = AIMORAProject.drawing_record(project.drawings, session.view)
         label = AIMORAProject.DrawingLabel(
             AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".label")),
-            session.view, session.layer, only(points), text, view.provenance,
+            session.view, drawing_layer, only(points), text, view.provenance,
         )
         return AIMORAProject.plan_drafting_edit(project, action; additions = [label])
     end
@@ -424,7 +1395,7 @@ function _drafting_plan(session::DraftingSession, request)
                 AIMORAProject.DrawingEntity(
                     AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value *
                         (length(points) == 2 ? ".entity" : ".entity.segment$index"))),
-                    session.view, session.layer, AIMORAProject.ProjectId("entity.line"),
+                    session.view, drawing_layer, AIMORAProject.ProjectId("entity.line"),
                     points[index:(index + 1)], view.provenance,
                 ) for index in 1:(length(points) - 1)
             ]
@@ -433,11 +1404,11 @@ function _drafting_plan(session::DraftingSession, request)
         if operation == "draw.rectangle"
             return AIMORAProject.plan_drafting_rectangle(project, action,
                 AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".entity")),
-                session.view, session.layer, points[1], points[2], view.provenance)
+                session.view, drawing_layer, points[1], points[2], view.provenance)
         end
         entity = AIMORAProject.DrawingEntity(
             AIMORAProject.ObjectIdentity(AIMORAProject.ProjectId(action.value * ".entity")),
-            session.view, session.layer,
+            session.view, drawing_layer,
             AIMORAProject.ProjectId(operation == "draw.line" ? "entity.line" :
                 operation == "draw.circle" ? "entity.circle" : "entity.polyline"),
             points, view.provenance,
@@ -449,20 +1420,89 @@ function _drafting_plan(session::DraftingSession, request)
         record = AIMORAProject.drawing_record(project.drawings, id)
         owner_view = record isa AIMORAProject.DrawingEntity ? record.container :
             record isa Union{AIMORAProject.DrawingLabel,AIMORAProject.DrawingRoute} ? record.view : nothing
+        if operation in ("modify.move", "modify.rotate", "modify.scale") && owner_view != session.view
+            same_document_block_member(owner_view) && continue
+        end
         owner_view == session.view || throw(ServiceError(
             "INVALID_REQUEST", "Selected drafting records must belong to the active view.",
         ))
     end
+    if operation == "modify.rotate"
+        length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Rotation requires one pivot point."))
+        degrees = AIMORAProject.parse_exact_decimal(
+            _required_string(request["attributes"], "angle_degrees"; maximum_bytes = 4096))
+        return AIMORAProject.plan_drafting_rotation(project, action, selection, only(points), degrees)
+    end
     if operation == "modify.scale"
         length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Scale requires one pivot point."))
-        factor = AIMORAProject.parse_exact_decimal(
-            _required_string(request["attributes"], "factor"; maximum_bytes = 4096))
+        attributes = request["attributes"]
+        has_horizontal_scale = haskey(attributes, "factor_x")
+        has_vertical_scale = haskey(attributes, "factor_y")
+        has_axis_scale = has_horizontal_scale || has_vertical_scale
+        has_axis_scale && !(has_horizontal_scale && has_vertical_scale) && throw(ServiceError(
+            "INVALID_REQUEST", "Axis scaling requires both factor_x and factor_y."))
+        factor = if has_axis_scale
+            (AIMORAProject.parse_exact_decimal(_required_string(attributes, "factor_x"; maximum_bytes = 4096)),
+                AIMORAProject.parse_exact_decimal(_required_string(attributes, "factor_y"; maximum_bytes = 4096)))
+        else
+            AIMORAProject.parse_exact_decimal(
+                _required_string(attributes, "factor"; maximum_bytes = 4096))
+        end
         return AIMORAProject.plan_drafting_scale(project, action, selection, only(points), factor)
     end
     if operation in ("modify.move", "modify.copy")
         length(points) == 2 || throw(ServiceError("INVALID_REQUEST", "Move or copy requires base and destination points."))
         if operation == "modify.copy"
             return AIMORAProject.plan_drafting_copy(project, action, selection, points[1], points[2])
+        end
+        grip_keys = ("ellipse_axis_index", "arc_point_index", "endpoint_index", "path_vertex_index", "path_segment_index",
+            "path_vertex_remove_index", "path_segment_move_index")
+        count(key -> haskey(request["attributes"], key), grip_keys) <= 1 ||
+            throw(ServiceError("INVALID_REQUEST", "Choose exactly one kind of drafting grip."))
+        if haskey(request["attributes"], "path_segment_move_index")
+            index = tryparse(Int, _required_string(request["attributes"],
+                "path_segment_move_index"; maximum_bytes = 8))
+            isnothing(index) && throw(ServiceError("INVALID_REQUEST", "Path segment index must be an integer."))
+            return AIMORAProject.plan_drafting_path_segment(project, action, session.view,
+                selection, index, points[1], points[2])
+        end
+        if haskey(request["attributes"], "path_vertex_remove_index")
+            index = tryparse(Int, _required_string(request["attributes"],
+                "path_vertex_remove_index"; maximum_bytes = 8))
+            isnothing(index) && throw(ServiceError("INVALID_REQUEST", "Path vertex index must be an integer."))
+            return AIMORAProject.plan_drafting_path_vertex_removal(project, action,
+                session.view, selection, index)
+        end
+        for (key, planner) in (("ellipse_axis_index", AIMORAProject.plan_drafting_ellipse_axis),
+            ("path_vertex_index", AIMORAProject.plan_drafting_path_vertex),
+            ("path_segment_index", AIMORAProject.plan_drafting_path_insertion))
+            if haskey(request["attributes"], key)
+                index = tryparse(Int, _required_string(request["attributes"], key; maximum_bytes = 8))
+                isnothing(index) && throw(ServiceError("INVALID_REQUEST", "Path grip index must be an integer."))
+                if key == "path_vertex_index"
+                    return AIMORAProject.plan_drafting_path_vertex(project, action, session.view,
+                        selection, index, points[2]; merge_adjacent)
+                end
+                return planner(project, action, session.view, selection, index, points[2])
+            end
+        end
+        if haskey(request["attributes"], "arc_point_index")
+            haskey(request["attributes"], "endpoint_index") && throw(ServiceError(
+                "INVALID_REQUEST", "Choose either a line endpoint or an arc defining point."))
+            arc_point_index = tryparse(Int, _required_string(request["attributes"],
+                "arc_point_index"; maximum_bytes = 8))
+            isnothing(arc_point_index) && throw(ServiceError(
+                "INVALID_REQUEST", "Arc point index must be 1, 2, or 3."))
+            return AIMORAProject.plan_drafting_arc_point(project, action, session.view,
+                selection, arc_point_index, points[2])
+        end
+        if haskey(request["attributes"], "endpoint_index")
+            endpoint_index = tryparse(Int,
+                _required_string(request["attributes"], "endpoint_index"; maximum_bytes = 8))
+            isnothing(endpoint_index) && throw(ServiceError("INVALID_REQUEST",
+                "Line endpoint index must be 1 or 2."))
+            return AIMORAProject.plan_drafting_line_endpoint(project, action, session.view,
+                selection, endpoint_index, points[2])
         end
         return AIMORAProject.plan_drafting_translation(project, action, selection, points[1], points[2])
     elseif operation == "modify.erase"
@@ -477,12 +1517,40 @@ function _commit_drafting!(session::DraftingSession, request)
         "status" => "conflict", "revision" => drafting_revision(session), "issues" => Any[],
     )
     try
+        clipboard_json = nothing
+        if request["operation"] in ("measure.distance", "measure.area")
+            return _drafting_measurement_response(session, request)
+        end
+        if request["operation"] in ("clipboard.copy", "clipboard.cut")
+            points = _drafting_points(request)
+            length(points) == 1 || throw(ServiceError("INVALID_REQUEST", "Clipboard capture requires one base point."))
+            clipboard = AIMORAProject.capture_drafting_clipboard(session.revision.project,
+                session.view, AIMORAProject.ProjectId.(request["semantic_ids"]), only(points))
+            clipboard_json = try
+                _encode_drafting_clipboard_json(clipboard;
+                    max_bytes = min(1_048_576, session.limits.max_control_frame_bytes - 1024))
+            catch error
+                error isa ArgumentError || rethrow()
+                throw(ServiceError("RESOURCE_TOO_LARGE", "The clipboard fragment exceeds transport limits."))
+            end
+            if request["operation"] == "clipboard.copy"
+                result = merge(_drafting_description(session), Dict{String,Any}(
+                    "status" => "accepted", "clipboard_json" => clipboard_json,
+                    "changed_owner_ids" => String[], "affected_view_ids" => String[],
+                    "invalidations" => String[], "issues" => Any[]))
+                return _bounded_drafting_response(session, result)
+            end
+        end
         plan = _drafting_plan(session, request)
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
         history_entry = history_operation ? nothing : DraftingHistoryEntry(plan.commands,
             AIMORAProject.inverse_commands(session.revision.project, plan.commands))
         transaction = AIMORAProject.begin_project_transaction(session.revision)
-        AIMORAProject.apply_drafting_edit!(transaction, plan)
+        if plan isa AIMORAProject.SemanticSldEditPlan
+            AIMORAProject.apply_semantic_sld_edit!(transaction, plan)
+        else
+            AIMORAProject.apply_drafting_edit!(transaction, plan)
+        end
         view = AIMORAProject.drawing_record(transaction.working.drawings, session.view)
         provenance = AIMORAProject.RevisionProvenance(
             AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"]))),
@@ -499,11 +1567,17 @@ function _commit_drafting!(session::DraftingSession, request)
             "affected_view_ids" => [session.view.value],
             "invalidations" => ["views"], "issues" => Any[],
             "drawing_scene" => _drafting_scene(revision.project, session.view, session.limits),
+            "drawing_layers" => _drafting_layer_descriptions(revision.project, session.view, session.limits),
+            "drawing_blocks" => _drafting_block_descriptions(revision.project, session.view, session.limits),
+            "drawing_groups" => _drafting_group_descriptions(revision.project, session.view, session.limits),
+            "drawing_selection_sets" => _drafting_selection_set_descriptions(revision.project, session.view, session.limits),
+            "drawing_links" => _drafting_link_descriptions(revision.project, session.view, session.limits),
             "can_undo" => request["operation"] == "edit.undo" ? length(session.history.undo) > 1 :
                 request["operation"] == "edit.redo" ? true : history_entry.retained_bytes <= session.history.maximum_bytes,
             "can_redo" => request["operation"] == "edit.undo" ? true :
                 request["operation"] == "edit.redo" ? length(session.history.redo) > 1 : false,
         )
+        isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)
         _bounded_drafting_response(session, result)
         if request["operation"] == "edit.undo"
             push!(session.history.redo, pop!(session.history.undo))

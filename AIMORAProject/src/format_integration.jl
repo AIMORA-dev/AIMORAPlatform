@@ -818,11 +818,266 @@ function _record(node::AIMORAFormats.FormatNode)
     )
 end
 
+function _catalog_binding_is_serializable(binding::CatalogBinding)
+    return binding.catalog.kind == ReferenceCatalog &&
+        binding.catalog.path == ReferencePath() &&
+        binding.catalog.target isa Union{LocalReferenceTarget,GlobalReferenceTarget}
+end
+
+function _catalog_binding_node(binding::CatalogBinding)
+    _catalog_binding_is_serializable(binding) || _semantic_fail(
+        :unsupported_catalog_binding,
+        "catalog-backed semantic views require a catalog reference without a nested path",
+    )
+    target_kind, target_id = if binding.catalog.target isa LocalReferenceTarget
+        "local", binding.catalog.target.id.value
+    else
+        "global", binding.catalog.target.id.uri
+    end
+    return _format_mapping(
+        "target_kind" => _format_string(target_kind),
+        "target_id" => _format_string(target_id),
+        "version" => _format_string(string(binding.version)),
+        "content_sha256" => _format_string(binding.content_hash.sha256),
+        "provenance" => _provenance_node(binding.provenance),
+    )
+end
+
+function _catalog_binding(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["target_kind", "target_id", "version", "content_sha256", "provenance"])
+    target_kind = _string(values["target_kind"])
+    target_id = _string(values["target_id"])
+    target = if target_kind == "local"
+        ProjectId(target_id)
+    elseif target_kind == "global"
+        GlobalId(target_id)
+    else
+        _project_format_fail(:invalid_catalog_target_kind, "catalog target kind must be local or global", values["target_kind"])
+    end
+    reference = ProjectReference(ReferenceCatalog, target)
+    return CatalogBinding(
+        reference,
+        VersionNumber(_string(values["version"])),
+        ContentDigest(_string(values["content_sha256"])),
+        _provenance(values["provenance"]),
+    )
+end
+
+function _format_asset_type_node(asset_type::SemanticTypeId)
+    return _format_mapping(
+        "namespace" => _format_string(asset_type.namespace.value),
+        "name" => _format_string(asset_type.name.value),
+        "version" => _format_string(string(asset_type.version)),
+    )
+end
+
+function _format_asset_type(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["namespace", "name", "version"])
+    return SemanticTypeId(
+        NamespaceId(_string(values["namespace"])),
+        ProjectId(_string(values["name"])),
+        VersionNumber(_string(values["version"])),
+    )
+end
+
+function _format_asset_property_node(property::AssetProperty)
+    return _format_mapping(
+        "path" => _format_string(string(property.path)),
+        "value" => _canonical_value_node(property.value),
+        "provenance" => _provenance_node(property.provenance),
+    )
+end
+
+function _format_asset_property(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["path", "value", "provenance"])
+    return AssetProperty(
+        FieldPath(_string(values["path"])),
+        _canonical_value(values["value"]),
+        _provenance(values["provenance"]),
+    )
+end
+
+function _format_derived_property_node(property::DerivedAssetProperty)
+    return _format_mapping(
+        "property" => _format_asset_property_node(property.property),
+        "operation" => _format_asset_type_node(property.operation),
+        "upstream_hashes" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_string(digest.sha256) for digest in property.upstream_hashes
+        ]),
+    )
+end
+
+function _format_derived_property(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["property", "operation", "upstream_hashes"])
+    return DerivedAssetProperty(
+        _format_asset_property(values["property"]),
+        _format_asset_type(values["operation"]),
+        ContentDigest[ContentDigest(_string(item)) for item in _sequence(values["upstream_hashes"])],
+    )
+end
+
+function _format_validity_limit_node(limit::ValidityLimit)
+    lower_entries = isnothing(limit.lower) ? Pair[] : ["lower" => _canonical_value_node(limit.lower)]
+    upper_entries = isnothing(limit.upper) ? Pair[] : ["upper" => _canonical_value_node(limit.upper)]
+    return _format_mapping(
+        "quantity" => _format_asset_type_node(limit.quantity),
+        "lower_inclusive" => _format_bool(limit.lower_inclusive),
+        "upper_inclusive" => _format_bool(limit.upper_inclusive),
+        lower_entries...,
+        upper_entries...,
+    )
+end
+
+function _format_scalar_physical(node::AIMORAFormats.FormatNode)
+    value = _canonical_value(node)
+    value isa PhysicalValue{ScalarQuantity} || _project_format_fail(
+        :scalar_physical_value_required,
+        "validity bounds require scalar physical values",
+        node,
+    )
+    return value
+end
+
+function _format_validity_limit(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["quantity", "lower_inclusive", "upper_inclusive"], ["lower", "upper"])
+    return ValidityLimit(
+        _format_asset_type(values["quantity"]);
+        lower = haskey(values, "lower") ? _format_scalar_physical(values["lower"]) : nothing,
+        upper = haskey(values, "upper") ? _format_scalar_physical(values["upper"]) : nothing,
+        lower_inclusive = _bool(values["lower_inclusive"]),
+        upper_inclusive = _bool(values["upper_inclusive"]),
+    )
+end
+
+function _format_study_realization_node(realization::StudyRealization)
+    return _format_mapping(
+        "id" => _format_string(realization.id.value),
+        "model" => _format_asset_type_node(realization.model),
+        "representation" => _format_string(_enum_string(realization.representation)),
+        "fidelity" => _format_string(_enum_string(realization.fidelity)),
+        "availability" => _format_string(_enum_string(realization.availability)),
+        "qualification" => _format_string(_enum_string(realization.qualification)),
+        "parameters" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_asset_property_node(property) for property in realization.parameters
+        ]),
+        "derived_parameters" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_derived_property_node(property) for property in realization.derived_parameters
+        ]),
+        "validity" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_validity_limit_node(limit) for limit in realization.validity
+        ]),
+        "provenance" => _provenance_node(realization.provenance),
+    )
+end
+
+function _format_study_realization(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["id", "model", "representation", "fidelity", "availability",
+        "qualification", "parameters", "derived_parameters", "validity", "provenance"])
+    return StudyRealization(
+        ProjectId(_string(values["id"])),
+        _format_asset_type(values["model"]),
+        _parse_enum(ModelRepresentation, values["representation"]),
+        _parse_enum(ModelFidelity, values["fidelity"]),
+        _parse_enum(ModelAvailability, values["availability"]),
+        _parse_enum(ModelQualification, values["qualification"]),
+        AssetProperty[_format_asset_property(item) for item in _sequence(values["parameters"])],
+        DerivedAssetProperty[_format_derived_property(item) for item in _sequence(values["derived_parameters"])],
+        ValidityLimit[_format_validity_limit(item) for item in _sequence(values["validity"])],
+        _provenance(values["provenance"]),
+    )
+end
+
+function _format_project_asset_node(asset::CanonicalAsset)
+    catalog_entries = isnothing(asset.catalog) ? Pair[] : ["catalog" => _catalog_binding_node(asset.catalog)]
+    return _format_mapping(
+        "identity" => _object_identity_node(asset.identity),
+        "asset_type" => _format_asset_type_node(asset.asset_type),
+        "common" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_asset_property_node(property) for property in asset.common
+        ]),
+        "realizations" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_study_realization_node(realization) for realization in asset.realizations
+        ]),
+        "overrides" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_asset_property_node(override.property) for override in asset.overrides
+        ]),
+        "access" => _format_string(_enum_string(asset.access)),
+        "provenance" => _provenance_node(asset.provenance),
+        catalog_entries...,
+    )
+end
+
+function _format_project_asset(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["identity", "asset_type", "common", "realizations", "overrides",
+        "access", "provenance"], ["catalog"])
+    return CanonicalAsset(
+        _object_identity(values["identity"]),
+        _format_asset_type(values["asset_type"]),
+        AssetProperty[_format_asset_property(item) for item in _sequence(values["common"])],
+        StudyRealization[_format_study_realization(item) for item in _sequence(values["realizations"])],
+        _provenance(values["provenance"]);
+        catalog = haskey(values, "catalog") ? _catalog_binding(values["catalog"]) : nothing,
+        overrides = AssetOverride[
+            AssetOverride(_format_asset_property(item)) for item in _sequence(values["overrides"])
+        ],
+        access = _parse_enum(DataAccessClass, values["access"]),
+    )
+end
+
+function _view_projection_node(projection::ViewProjection)
+    return _format_mapping(
+        "identity" => _object_identity_node(projection.identity),
+        "view" => _format_string(projection.view.value),
+        "semantic_owner" => _format_string(projection.semantic_owner.value),
+        "provenance" => _provenance_node(projection.provenance),
+    )
+end
+
+function _view_projection(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["identity", "view", "semantic_owner", "provenance"])
+    return ViewProjection(
+        _object_identity(values["identity"]),
+        ProjectId(_string(values["view"])),
+        ProjectId(_string(values["semantic_owner"])),
+        _provenance(values["provenance"]),
+    )
+end
+
+function _semantic_views_node(project::CanonicalProject)
+    return _format_mapping(
+        "nodes" => _format_sequence(AIMORAFormats.FormatNode[_physical_graph_node_node(n) for n in project.graphs.nodes]),
+        "ports" => _format_sequence(AIMORAFormats.FormatNode[_physical_port_node(p) for p in project.graphs.ports]),
+        "physical_connections" => _format_sequence(AIMORAFormats.FormatNode[
+            _physical_connection_node(c) for c in project.graphs.physical_connections]),
+        "assets" => _format_sequence(AIMORAFormats.FormatNode[
+            _format_project_asset_node(asset) for asset in project.asset_library.assets
+        ]),
+        "projections" => _format_sequence(AIMORAFormats.FormatNode[
+            _view_projection_node(projection) for projection in project.graphs.view_projections
+        ]),
+    )
+end
+
+function _semantic_views(node::AIMORAFormats.FormatNode)
+    values = _mapping(node, ["assets", "projections"], ["nodes", "ports", "physical_connections"])
+    assets = CanonicalAsset[_format_project_asset(item) for item in _sequence(values["assets"])]
+    projections = ViewProjection[_view_projection(item) for item in _sequence(values["projections"])]
+    nodes = haskey(values, "nodes") ? GraphNode[_physical_graph_node(n) for n in _sequence(values["nodes"])] : GraphNode[]
+    ports = haskey(values, "ports") ? SemanticPort[_physical_port(p) for p in _sequence(values["ports"])] : SemanticPort[]
+    connections = haskey(values, "physical_connections") ? PhysicalConnection[
+        _physical_connection(c) for c in _sequence(values["physical_connections"])] : PhysicalConnection[]
+    return SemanticGraphs(; nodes, ports, physical_connections = connections,
+        view_projections = projections), AssetLibrary(assets = assets)
+end
+
 function _project_core_is_serializable(project::CanonicalProject)
-    isempty(project.graphs.nodes) && isempty(project.graphs.ports) &&
-        isempty(project.graphs.physical_connections) && isempty(project.graphs.signal_connections) &&
+    catalog_references_are_serializable = all(project.asset_library.assets) do asset
+        isnothing(asset.catalog) || _catalog_binding_is_serializable(asset.catalog)
+    end
+    all(port -> port.domain.family == PhysicalGraph && isnothing(port.signal_contract), project.graphs.ports) &&
+        isempty(project.graphs.signal_connections) &&
         isempty(project.graphs.workflow_dependencies) && isempty(project.graphs.cross_references) &&
-        isempty(project.graphs.view_projections) && isempty(project.asset_library.assets) &&
+        catalog_references_are_serializable &&
         isempty(project.asset_library.profiles) && isempty(project.asset_library.curves) &&
         isempty(project.asset_library.matrices) && isempty(project.asset_library.measurements) &&
         isempty(project.hierarchy.definitions) && isempty(project.hierarchy.instances) &&
@@ -846,6 +1101,11 @@ function project_format_node(project::CanonicalProject)
             metadata.identity.id.value, _drawing_workspace_data(project.drawings),
         ).drawing,
     ]
+    semantic_view_entries = isempty(project.asset_library.assets) && isempty(project.graphs.view_projections) &&
+        isempty(project.graphs.nodes) && isempty(project.graphs.ports) &&
+        isempty(project.graphs.physical_connections) ? Pair[] : [
+        "semantic_views" => _semantic_views_node(project),
+    ]
     project_node = _format_mapping(
         "identity" => _object_identity_node(metadata.identity),
         "name" => _format_string(metadata.name),
@@ -865,11 +1125,12 @@ function project_format_node(project::CanonicalProject)
         "units" => _format_sequence(AIMORAFormats.FormatNode[_unit_node(item) for item in project.units.units]),
         "records" => _format_sequence(AIMORAFormats.FormatNode[_record_node(item) for item in project.records]),
         drawing_entries...,
+        semantic_view_entries...,
     )
 end
 
 function _project_from_format_node(root::AIMORAFormats.FormatNode)
-    values = _mapping(root, ["format", "project", "namespaces", "schemas", "units", "records"], ["drawings"])
+    values = _mapping(root, ["format", "project", "namespaces", "schemas", "units", "records"], ["drawings", "semantic_views"])
     format_values = _mapping(values["format"], ["name", "version"])
     _string(format_values["name"]) == "aimora-project" || _project_format_fail(
         :unknown_project_format,
@@ -899,7 +1160,23 @@ function _project_from_format_node(root::AIMORAFormats.FormatNode)
     )
     units = UnitRegistry(UnitDefinition[_unit(item) for item in _sequence(values["units"])])
     records = CanonicalRecord[_record(item) for item in _sequence(values["records"])]
-    project = CanonicalProject(metadata, registry, units, records)
+    base_project = CanonicalProject(metadata, registry, units, records)
+    graphs, asset_library = haskey(values, "semantic_views") ?
+        _semantic_views(values["semantic_views"]) : (base_project.graphs, base_project.asset_library)
+    project = CanonicalProject(
+        metadata,
+        registry,
+        units,
+        records,
+        graphs,
+        asset_library,
+        base_project.hierarchy,
+        base_project.control_system,
+        base_project.event_scenarios,
+        base_project.orchestration,
+        base_project.verification,
+        base_project.drawings,
+    )
     if haskey(values, "drawings")
         document = AIMORAFormats.NativeDrawingDocument(metadata.identity.id.value, values["drawings"])
         workspace = _parse_drawing_workspace(AIMORAFormats.native_drawing_payload(document))
@@ -1002,12 +1279,25 @@ function _write_project_bytes(path::String, bytes::Vector{UInt8}; overwrite::Boo
     return path
 end
 
-"""Save one compact file or directory-root project using restricted YAML and atomic replacement."""
+function _project_document_has_includes(node::AIMORAFormats.FormatNode)
+    value = node.value
+    if value isa AIMORAFormats.FormatMapping
+        return any(value.entries) do entry
+            entry.key.value.value == "\$include" || _project_document_has_includes(entry.value)
+        end
+    elseif value isa AIMORAFormats.FormatSequence
+        return any(_project_document_has_includes, value.elements)
+    end
+    return false
+end
+
+"""Save a compact project atomically; never flatten an existing split-section root."""
 function save_project(
     path::AbstractString,
     project::CanonicalProject;
     overwrite::Bool = false,
     expected_source::Union{Nothing,ContentDigest} = nothing,
+    expected_project::Union{Nothing,ContentDigest} = nothing,
     policy::AIMORAFormats.FormatInputPolicy = AIMORAFormats.FormatInputPolicy(),
 )
     node = project_format_node(project)
@@ -1015,8 +1305,75 @@ function save_project(
     AIMORAFormats.format_succeeded(serialized) || return serialized
     requested = abspath(String(path))
     destination = endswith(lowercase(requested), ".aimora.yaml") ? requested : joinpath(requested, "project.aimora.yaml")
+    if overwrite && isfile(destination)
+        filesize(destination) <= policy.max_document_bytes || _semantic_fail(
+            :project_source_conflict, "Existing project root exceeds the configured document limit.")
+        existing = AIMORAFormats.parse_restricted_yaml(read(destination); source_name = destination, policy)
+        AIMORAFormats.format_succeeded(existing) || _semantic_fail(
+            :project_source_conflict, "Existing project root failed format validation; it was not replaced.")
+        if _project_document_has_includes(existing.value.root)
+            return _save_included_drawing_project(destination, project, existing.value.root;
+                expected_source, expected_project, policy)
+        end
+    end
     _write_project_bytes(destination, collect(serialized.value.bytes); overwrite, expected_source)
     return serialized
+end
+
+function _save_included_drawing_project(destination::String, project::CanonicalProject,
+        root::AIMORAFormats.FormatNode; expected_source, expected_project, policy)
+    isnothing(expected_project) && _semantic_fail(:project_directory_update_required,
+        "Included drawing publication requires the previously saved canonical project hash.")
+    loaded = open_project(destination)
+    isnothing(loaded.value) && _semantic_fail(:project_source_conflict,
+        "Existing included project failed canonical validation; no files were replaced.")
+    previous = loaded.value.project
+    !isnothing(expected_project) && project_resolved_hash(previous) != expected_project &&
+        _semantic_fail(:project_source_conflict, "Included project sections changed outside Studio.")
+    if project_resolved_hash(previous) == project_resolved_hash(project)
+        !isnothing(expected_source) &&
+            ContentDigest(bytes2hex(SHA.sha256(read(destination)))) != expected_source &&
+            _semantic_fail(:project_source_conflict, "Project root changed outside Studio.")
+        return AIMORAFormats.serialize_restricted_yaml(root; policy)
+    end
+    old_entries = _mapping_entries(project_format_node(previous))
+    new_entries = _mapping_entries(project_format_node(project))
+    delete!(old_entries, "drawings")
+    delete!(new_entries, "drawings")
+    old_core = _format_mapping((key => old_entries[key] for key in sort!(collect(keys(old_entries))))...)
+    new_core = _format_mapping((key => new_entries[key] for key in sort!(collect(keys(new_entries))))...)
+    AIMORAFormats.serialize_canonical_json(old_core).value.bytes ==
+        AIMORAFormats.serialize_canonical_json(new_core).value.bytes ||
+        _semantic_fail(:project_directory_update_required,
+            "This save changes more than the drawing section and needs coherent multi-section publication.")
+    entries = _mapping_entries(root)
+    haskey(entries, "drawings") && entries["drawings"].value isa AIMORAFormats.FormatMapping ||
+        _semantic_fail(:project_directory_update_required, "The project has no separately owned drawing include.")
+    include_entries = _mapping_entries(entries["drawings"])
+    length(include_entries) == 1 && haskey(include_entries, "\$include") &&
+        include_entries["\$include"].value isa AIMORAFormats.FormatString ||
+        _semantic_fail(:project_directory_update_required, "Drawing publication requires one direct include.")
+    relative = include_entries["\$include"].value.value
+    directory = realpath(dirname(destination))
+    section = abspath(joinpath(directory, relative))
+    confined = relpath(section, directory)
+    !isabspath(relative) && confined != ".." &&
+        !startswith(replace(confined, '\\' => '/'), "../") &&
+        isfile(section) && !islink(section) && realpath(section) == section ||
+        _semantic_fail(:project_publication_boundary, "Drawing include escaped its canonical project directory.")
+    original_root = read(destination)
+    original_section = read(section)
+    !isnothing(expected_source) && ContentDigest(bytes2hex(SHA.sha256(original_root))) != expected_source &&
+        _semantic_fail(:project_source_conflict, "Project root changed outside Studio.")
+    drawing_node = _mapping_entries(project_format_node(project))["drawings"]
+    serialized = AIMORAFormats.serialize_restricted_yaml(drawing_node; policy)
+    AIMORAFormats.format_succeeded(serialized) || return serialized
+    validate_project(project)
+    read(destination) == original_root || _semantic_fail(:project_source_conflict,
+        "Project root changed before drawing publication.")
+    _write_project_bytes(section, collect(serialized.value.bytes); overwrite = true,
+        expected_source = ContentDigest(bytes2hex(SHA.sha256(original_section))))
+    return AIMORAFormats.serialize_restricted_yaml(root; policy)
 end
 
 function _same_project_foundation(left::CanonicalProject, right::CanonicalProject)

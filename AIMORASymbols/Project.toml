@@ -1,0 +1,18 @@
+name = "AIMORASymbols"
+uuid = "b4a8e1d7-5c92-4a31-9f60-2d8c7e3a1b54"
+version = "1.0.0"
+authors = ["Ahmed Elkholy"]
+license = "PolyForm-Noncommercial-1.0.0"
+
+[deps]
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+
+[compat]
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

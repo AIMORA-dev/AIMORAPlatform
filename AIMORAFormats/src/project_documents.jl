@@ -11,6 +11,7 @@ end
     ProjectDocumentationResource = 0x05
     ProjectDerivedResource = 0x06
     ProjectChecksumResource = 0x07
+    ProjectPreferencesResource = 0x08
 end
 
 const _PROJECT_AUTHORITATIVE_DOCUMENT_DIRECTORIES = Set([
@@ -38,6 +39,7 @@ const _PROJECT_ALLOWED_DIRECTORIES = union(
     _PROJECT_ARTIFACT_DIRECTORIES,
     _PROJECT_IMPORT_DIRECTORIES,
     _PROJECT_DERIVED_DIRECTORIES,
+    Set([".aimora"]),
 )
 const _PROJECT_WINDOWS_RESERVED_NAMES = Set(vcat(
     ["CON", "PRN", "AUX", "NUL"],
@@ -263,6 +265,7 @@ function _project_is_yaml(path::String)
 end
 
 function _project_classify_path(path::String)
+    path == ".aimora/settings.json" && return ProjectPreferencesResource
     path == "project.aimora.yaml" && return ProjectAuthoritativeDocument
     path == "checksums.sha256" && return ProjectChecksumResource
     segments = split(path, '/')
@@ -327,6 +330,10 @@ function _project_discover_directory(root::String, policy::ProjectResolutionPoli
                     "project root contains unknown directory $(name)",
                     _project_path_span(name),
                 )
+            elseif relative_directory == ".aimora"
+                _project_fail(:unknown_project_directory,
+                    "project preferences directory cannot contain nested directories",
+                    _project_path_span(relative))
             end
             span = _project_path_span(relative)
             _project_portable_path(relative, span)
@@ -380,6 +387,8 @@ function _project_discover_directory(root::String, policy::ProjectResolutionPoli
                 span,
             )
             size = stat(absolute).size
+            role == ProjectPreferencesResource && size > 1024 * 1024 && _project_fail(
+                :project_preferences_size_limit, "project settings exceed the 1 MiB preference limit", span)
             size <= typemax(Int) || _project_fail(
                 :project_file_too_large,
                 "project file size exceeds the host integer range",
@@ -801,6 +810,9 @@ function _project_verify_checksum_manifest!(
             "checksum manifest must not make derived files authoritative",
             record.span,
         )
+        candidate.role == ProjectPreferencesResource && _project_fail(
+            :project_preferences_checksum_prohibited,
+            "checksum manifest must not make UI preferences authoritative", record.span)
         digest = isnothing(candidate.sha256) ?
             _project_hash_file!(candidate, state.policy, record.span) : candidate.sha256
         digest == record.sha256 || _project_fail(
@@ -846,6 +858,7 @@ function _project_source_hash(
             ProjectDocumentationResource,
             ProjectImportResource,
             ProjectDerivedResource,
+            ProjectPreferencesResource,
         ) && continue
         isnothing(candidate.sha256) && continue
         print(output, UInt8(candidate.role), '\0', path, '\0', candidate.sha256, '\0')

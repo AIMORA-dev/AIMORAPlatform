@@ -1,3 +1,5 @@
+include("exact_decimal_formatting.jl")
+
 @testset "exact decimal and rational semantics" begin
     @test parse_exact_decimal("123.4500") == ExactDecimal(12345, -2)
     @test parse_exact_decimal("1.2345e2") == ExactDecimal(12345, -2)

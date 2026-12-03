@@ -111,8 +111,12 @@ function _field_readiness_reasons(
     return reasons
 end
 
-function _study_asset_owners(study::StudyRequest)
+function _study_asset_owners(project::CanonicalProject, study::StudyRequest)
     owners = Set{ProjectId}()
+    connected_ports = Set(connection.port for connection in project.graphs.physical_connections)
+    for port in project.graphs.ports
+        port.identity.id in connected_ports && push!(owners, port.owner)
+    end
     for output in study.outputs
         output.target.kind == ReferenceAsset && output.target.target isa LocalReferenceTarget &&
             push!(owners, output.target.target.id)
@@ -122,7 +126,7 @@ end
 
 function _realization_readiness_reasons(project::CanonicalProject, study::StudyRequest)
     reasons = StudyReadinessReason[]
-    for owner in _study_asset_owners(study)
+    for owner in _study_asset_owners(project, study)
         index = findfirst(item -> item.identity.id == owner, project.asset_library.assets)
         isnothing(index) && continue
         asset = project.asset_library.assets[index]
@@ -177,7 +181,8 @@ function _current_prerequisite_result(
         result.scenario_hash == _expected_study_scenario_hash(project, upstream),
         matches,
     )
-    return isnothing(current) ? nothing : matches[current], true
+    isnothing(current) && return nothing, false
+    return matches[current], true
 end
 
 function _prerequisite_readiness_reasons(project::CanonicalProject, study::StudyRequest)

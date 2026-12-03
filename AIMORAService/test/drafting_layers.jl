@@ -30,6 +30,7 @@ using Test
         @test length(opened["drawing_layers"]) == 1
         created = edit("layer.create"; attributes = Dict("name" => "Annotations"))
         layer_id = only(created["changed_owner_ids"])
+        @test length(created["drawing_layers"]) == 2
         @test length(describe()["drawing_layers"]) == 2
         @test_throws ServiceError edit("layer.create"; attributes = Dict("name" => "annotations"))
         line = edit("draw.line", String[], [[0.0, 0.0], [10.0, 5.0]])
@@ -39,8 +40,10 @@ using Test
         hidden = edit("layer.update"; attributes = Dict("layer_id" => layer_id,
             "name" => "Notes", "visible" => false, "printable" => false))
         @test isempty(hidden["drawing_scene"]["items"])
+        @test !only(layer for layer in hidden["drawing_layers"] if layer["id"] == layer_id)["visible"]
         restored = edit("edit.undo")
         @test length(restored["drawing_scene"]["items"]) == 1
+        @test only(layer for layer in restored["drawing_layers"] if layer["id"] == layer_id)["visible"]
         layer = only(layer for layer in describe()["drawing_layers"] if layer["id"] == layer_id)
         @test layer["name"] == "Annotations" && layer["visible"] && layer["printable"]
         redone = edit("edit.redo")
@@ -63,6 +66,30 @@ using Test
         edit("edit.undo")
         @test length(describe()["drawing_layers"]) == 1
         @test isempty(describe()["drawing_scene"]["items"])
+        disposable = edit("layer.create"; attributes = Dict("name" => "Temporary"))
+        disposable_id = only(disposable["changed_owner_ids"])
+        deleted = edit("layer.delete"; attributes = Dict("layer_id" => disposable_id))
+        @test length(deleted["drawing_layers"]) == 1
+        @test length(edit("edit.undo")["drawing_layers"]) == 2
+        @test length(edit("edit.redo")["drawing_layers"]) == 1
+        @test_throws ServiceError edit("layer.delete";
+            attributes = Dict("layer_id" => only(opened["drawing_layers"])["id"]))
+        current = edit("layer.create"; attributes = Dict("name" => "New Geometry"))
+        current_id = only(current["changed_owner_ids"])
+        drawn = edit("draw.line", String[], [[2.0, 3.0], [5.0, 7.0]];
+            attributes = Dict("layer_id" => current_id))
+        drawn_id = only(drawn["changed_owner_ids"])
+        AIMORAService.dispatch_request!(state, "save-current-layer", "project.save",
+            Dict("project_id" => project_id, "base_revision" => revision[]))
+        current_project = open_project(path).value.project
+        @test drawing_record(current_project.drawings, ProjectId(drawn_id)).layer == ProjectId(current_id)
+        @test describe()["drawing_layer_id"] == only(opened["drawing_layers"])["id"]
+        edit("layer.update"; attributes = Dict("layer_id" => current_id,
+            "name" => "New Geometry", "visible" => false, "printable" => true))
+        @test_throws ServiceError edit("draw.line", String[], [[0.0, 0.0], [1.0, 1.0]];
+            attributes = Dict("layer_id" => current_id))
+        @test_throws ServiceError edit("draw.line", String[], [[0.0, 0.0], [1.0, 1.0]];
+            attributes = Dict("layer_id" => drawn_id))
     end
 end
 end

@@ -76,6 +76,68 @@ using Test
             restored = edit("edit.undo", String[], Vector{Float64}[])
             @test restored["drawing_scene"] == original_scene
         end
+        unchanged = AIMORAService.dispatch_request!(state, "arrangement-before-rejections",
+            "project.describe", Dict("project_id" => project_id)).result
+        invalid_cases = (
+            ("modify.align_anchor_x", ids, [[0.0, 0.0]], opened["revision"]),
+            ("modify.align_anchor_y", [ids[1], ids[1]], [[0.0, 0.0]], revision[]),
+            ("modify.align_anchor_x", ["drawing.missing.anchor"], [[0.0, 0.0]], revision[]),
+            ("modify.align_anchor_x", ids, Vector{Float64}[], revision[]),
+            ("modify.align_anchor_y", ids, [[0.0, 0.0], [1.0, 1.0]], revision[]),
+            ("modify.align_anchor_x", ids, [["invalid", "0"]], revision[]),
+            ("modify.distribute_anchor_x", ids[1:2], Vector{Float64}[], revision[]),
+            ("modify.distribute_anchor_y", [ids[1], ids[1], ids[3]], Vector{Float64}[], revision[]),
+            ("modify.distribute_anchor_x", [ids[1], ids[2], "drawing.missing.anchor"],
+                Vector{Float64}[], revision[]),
+        )
+        for (index, (operation, selection, points, base_revision)) in enumerate(invalid_cases)
+            request = Dict{String,Any}("project_id" => project_id,
+                "base_revision" => base_revision,
+                "transaction_id" => "arrangement-rejected-$(index)",
+                "operation" => operation, "semantic_ids" => selection,
+                "points" => points, "attributes" => Dict{String,Any}())
+            @test_throws ServiceError AIMORAService.dispatch_request!(state,
+                "arrangement-rejected-$(index)", "semantic.commit", request)
+            described = AIMORAService.dispatch_request!(state,
+                "arrangement-after-rejection-$(index)", "project.describe",
+                Dict("project_id" => project_id)).result
+            for field in ("revision", "drawing_scene", "modified", "can_undo", "can_redo")
+                @test described[field] == unchanged[field]
+            end
+        end
+        annotation = edit("draw.text", String[], [[2.0, 3.0]];
+            attributes = Dict{String,Any}("text" => "Aligned annotation"))
+        annotation_id = only(annotation["changed_owner_ids"])
+        mixed_selection = [ids[1], annotation_id, ids[3]]
+        mixed_scene = annotation["drawing_scene"]
+        for (operation, expected_anchor) in (
+            ("modify.align_anchor_x", ("0", "3")),
+            ("modify.align_anchor_y", ("2", "0")),
+            ("modify.distribute_anchor_x", ("5", "3")),
+            ("modify.distribute_anchor_y", ("2", "5")))
+            points = startswith(operation, "modify.align") ? [[0.0, 0.0]] : Vector{Float64}[]
+            arranged = edit(operation, reverse(mixed_selection), points)
+            AIMORAService.dispatch_request!(state, "save-mixed-$(operation)", "project.save",
+                Dict("project_id" => project_id, "base_revision" => revision[]))
+            canonical = open_project(path).value.project
+            saved_label = only(label for label in canonical.drawings.labels
+                if label.identity.id == ProjectId(annotation_id))
+            @test saved_label.anchor == DrawingCoordinate(parse_exact_decimal(expected_anchor[1]),
+                parse_exact_decimal(expected_anchor[2]))
+            @test saved_label.text == "Aligned annotation"
+            @test project_physics_hash(canonical) == initial_physics
+            fresh = AIMORAService.ServiceState(configuration)
+            reopened = AIMORAService.dispatch_request!(fresh, "reopen-mixed-$(operation)",
+                "project.open", Dict("path" => path, "mode" => "drafting")).result
+            @test reopened["drawing_scene"] == arranged["drawing_scene"]
+            undone = edit("edit.undo", String[], Vector{Float64}[])
+            @test undone["drawing_scene"] == mixed_scene
+            redone = edit("edit.redo", String[], Vector{Float64}[])
+            @test redone["drawing_scene"] == arranged["drawing_scene"]
+            @test !redone["modified"]
+            restored = edit("edit.undo", String[], Vector{Float64}[])
+            @test restored["drawing_scene"] == mixed_scene
+        end
     end
 end
 end

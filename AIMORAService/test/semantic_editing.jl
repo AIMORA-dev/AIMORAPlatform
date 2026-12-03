@@ -62,6 +62,28 @@ using AIMORAService
         @test received[]["semantic_ids"] == ["port.source", "port.target"]
         @test received[]["points"] == [[10.0, 20.0], [30.0, 40.0]]
 
+        cross_reference = copy(parameters)
+        cross_reference["base_revision"] = revision[]
+        cross_reference["transaction_id"] = "studio-cross-reference"
+        cross_reference["operation"] = "cross_reference.update"
+        cross_reference["semantic_ids"] = Any["asset.transformer.1"]
+        cross_reference["points"] = Any[Any[42.0, 27.0]]
+        cross_reference["attributes"] = Dict{String,Any}(
+            "text" => "T1",
+            "bound_field" => "name",
+        )
+        committed = AIMORAService.dispatch_request!(
+            state,
+            "request-cross-reference",
+            "semantic.commit",
+            cross_reference,
+        )
+        @test committed.result["status"] == "accepted"
+        @test received[]["operation"] == "cross_reference.update"
+        @test received[]["semantic_ids"] == ["asset.transformer.1"]
+        @test received[]["points"] == [[42.0, 27.0]]
+        @test received[]["attributes"] == Dict("text" => "T1", "bound_field" => "name")
+
         for operation in ("layout.initial", "layout.full")
             whole_view = copy(parameters)
             whole_view["base_revision"] = revision[]

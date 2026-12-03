@@ -1,24 +1,32 @@
 name = "AIMORAService"
 uuid = "54bbdfc6-6134-4d5a-90dd-4d1a26642ec2"
+license = "PolyForm-Noncommercial-1.0.0"
 version = "0.1.0"
 authors = ["Ahmed Elkholy <ahmed_elkholy@f-eng.tanta.edu.eg>"]
-license = "PolyForm-Noncommercial-1.0.0"
 
 [deps]
+AIMORACatalogs = "2b6c9f6e-dc5c-4462-b175-cd3ce62f4f80"
 AIMORAProject = "6e87310f-3ba6-4e69-9b4a-8a1fcbcc0c12"
+AIMORASymbols = "b4a8e1d7-5c92-4a31-9f60-2d8c7e3a1b54"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
-[compat]
-AIMORAProject = "1"
-JSON3 = "1"
-julia = "1.10"
-
 [sources]
+AIMORACatalogs = {path = "../../AIMORAResources/AIMORACatalogs"}
 AIMORAProject = {path = "../AIMORAProject"}
+AIMORASymbols = {path = "../AIMORASymbols"}
+
+[compat]
+AIMORACatalogs = "0.1"
+AIMORAProject = "1"
+AIMORASymbols = "1"
+JSON3 = "1"
+PrecompileTools = "1"
+julia = "1.10"
 
 [extras]
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"

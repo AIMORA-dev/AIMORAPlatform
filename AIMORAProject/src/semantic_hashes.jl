@@ -69,8 +69,11 @@ Base.:(==)(left::ProjectSemanticHashes, right::ProjectSemanticHashes) =
     left.physics == right.physics && left.view == right.view &&
     left.execution == right.execution
 
-_semantic_digest(domain::String, signature::String) =
-    ContentDigest(bytes2hex(SHA.sha256(domain * "\n" * signature)))
+function _semantic_digest(domain::String, signature::String)
+    buffer = IOBuffer(sizehint = ncodeunits(domain) + 1 + ncodeunits(signature))
+    write(buffer, domain, '\n', signature)
+    return ContentDigest(bytes2hex(SHA.sha256(take!(buffer))))
+end
 
 function _dimension_signature(dimension::DimensionVector)
     return join(string.(dimension.exponents), ',')
@@ -131,47 +134,68 @@ function _canonical_uncertainty_signature(project::CanonicalProject, uncertainty
 end
 
 function _semantic_signature(project::CanonicalProject, value, layer::SemanticHashLayer)
+    buffer = IOBuffer()
+    _write_semantic_signature(buffer, project, value, layer)
+    return String(take!(buffer))
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject, value, layer::SemanticHashLayer)
     if value isa PhysicalValue
         uncertainty = isnothing(value.uncertainty) ? "" :
             _canonical_uncertainty_signature(project, value.uncertainty)
-        return "physical:" * _canonical_quantity_signature(project, value.quantity) *
-            ":uncertainty:" * uncertainty * ":provenance:" *
-            (layer == HashPhysicalModel ? "excluded" : _scenario_value_signature(value.provenance))
+        return write(buffer, "physical:", _canonical_quantity_signature(project, value.quantity),
+            ":uncertainty:", uncertainty, ":provenance:",
+            (layer == HashPhysicalModel ? "excluded" : _scenario_value_signature(value.provenance)))
     elseif value isa ScalarQuantity
-        return _canonical_scalar_signature(project, value)
+        return write(buffer, _canonical_scalar_signature(project, value))
     elseif value isa ComplexQuantity
-        return _canonical_quantity_signature(project, value)
+        return write(buffer, _canonical_quantity_signature(project, value))
     elseif value isa QuantityUncertainty
-        return _canonical_uncertainty_signature(project, value)
+        return write(buffer, _canonical_uncertainty_signature(project, value))
     elseif value isa ProvenanceSource
-        return layer == HashPhysicalModel ? "provenance:excluded" : _scenario_value_signature(value)
+        return write(buffer, layer == HashPhysicalModel ? "provenance:excluded" : _scenario_value_signature(value))
     elseif value isa ObjectIdentity && layer == HashPhysicalModel
-        return "identity:" * value.id.value
+        return write(buffer, "identity:", value.id.value)
     elseif value isa ArtifactIdentity && layer == HashPhysicalModel
-        return join((
+        return write(buffer, join((
             "artifact",
             value.id.value,
             value.sha256,
             _scenario_value_signature(value.schema),
-        ), ':')
+        ), ':'))
     elseif value isa CanonicalList || value isa AbstractVector || value isa Tuple
-        return "list:[" * join((_semantic_signature(project, item, layer) for item in value), ',') * "]"
+        write(buffer, "list:[")
+        first = true
+        for item in value
+            first || write(buffer, ',')
+            _write_semantic_signature(buffer, project, item, layer)
+            first = false
+        end
+        return write(buffer, ']')
     elseif value isa Union{Nothing,Bool,Integer,AbstractString,Symbol,Enum,UUID,VersionNumber,DateTime}
-        return _scenario_value_signature(value)
+        return write(buffer, _scenario_value_signature(value))
     end
     type = typeof(value)
     isstructtype(type) ||
         _semantic_fail(:unsupported_semantic_hash_value, "semantic hash encountered mutable or executable data")
-    parts = String[]
+    write(buffer, "struct:", string(nameof(type)), '{')
+    first = true
     for name in fieldnames(type)
         layer == HashPhysicalModel && name in (:provenance, :access) && continue
-        push!(parts, String(name) * "=" * _semantic_signature(project, getfield(value, name), layer))
+        first || write(buffer, ',')
+        write(buffer, String(name), '=')
+        _write_semantic_signature(buffer, project, getfield(value, name), layer)
+        first = false
     end
-    return "struct:" * string(nameof(type)) * "{" * join(parts, ',') * "}"
+    return write(buffer, '}')
 end
 
 function _view_record_ids(project::CanonicalProject)
-    return Set(projection.view for projection in project.graphs.view_projections)
+    ids = Set{ProjectId}(projection.view for projection in project.graphs.view_projections)
+    for view in project.drawings.views
+        isnothing(view.semantic_view) || push!(ids, view.semantic_view)
+    end
+    return ids
 end
 
 function _graphs_without_views(graphs::SemanticGraphs)
@@ -195,7 +219,7 @@ function _orchestration_without_results(model::OrchestrationModel)
     )
 end
 
-function semantic_canonical_form(project::CanonicalProject, layer::SemanticHashLayer)
+function _semantic_payload(project::CanonicalProject, layer::SemanticHashLayer)
     if layer == HashPhysicalModel
         view_ids = _view_record_ids(project)
         payload = (
@@ -206,7 +230,7 @@ function semantic_canonical_form(project::CanonicalProject, layer::SemanticHashL
             controls = project.control_system,
             events = project.event_scenarios.events,
         )
-        return _semantic_signature(project, payload, layer)
+        return payload
     elseif layer == HashViewModel
         view_ids = _view_record_ids(project)
         payload = (
@@ -214,7 +238,7 @@ function semantic_canonical_form(project::CanonicalProject, layer::SemanticHashL
             projections = project.graphs.view_projections,
             drawings = project.drawings,
         )
-        return _semantic_signature(project, payload, layer)
+        return payload
     end
     payload = (
         metadata = project.metadata,
@@ -229,17 +253,94 @@ function semantic_canonical_form(project::CanonicalProject, layer::SemanticHashL
         orchestration = _orchestration_without_results(project.orchestration),
         drawings = project.drawings,
     )
-    return _semantic_signature(project, payload, layer)
+    return payload
+end
+
+semantic_canonical_form(project::CanonicalProject, layer::SemanticHashLayer) =
+    _semantic_signature(project, _semantic_payload(project, layer), layer)
+
+function _semantic_project_digest(domain::AbstractString, project::CanonicalProject,
+    layer::SemanticHashLayer)
+    buffer = IOBuffer()
+    write(buffer, domain, '\n')
+    _write_semantic_signature(buffer, project, _semantic_payload(project, layer), layer)
+    return ContentDigest(bytes2hex(SHA.sha256(take!(buffer))))
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::DrawingCoordinate, layer::SemanticHashLayer)
+    write(buffer, "struct:DrawingCoordinate{x=")
+    _write_semantic_signature(buffer, project, value.x, layer)
+    write(buffer, ",y=")
+    _write_semantic_signature(buffer, project, value.y, layer)
+    write(buffer, '}')
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::ExactRational, layer::SemanticHashLayer)
+    write(buffer, "struct:ExactRational{numerator=integer:", string(value.numerator),
+        ",denominator=integer:", string(value.denominator), ",negative_zero=bool:",
+        value.negative_zero ? "true" : "false", "}")
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::UnitId, layer::SemanticHashLayer)
+    write(buffer, "struct:UnitId{value=")
+    _write_semantic_signature(buffer, project, value.value, layer)
+    write(buffer, '}')
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::NamespaceId, layer::SemanticHashLayer)
+    write(buffer, "struct:NamespaceId{value=")
+    _write_semantic_signature(buffer, project, value.value, layer)
+    write(buffer, '}')
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::ContentDigest, layer::SemanticHashLayer)
+    write(buffer, "struct:ContentDigest{sha256=")
+    _write_semantic_signature(buffer, project, value.sha256, layer)
+    write(buffer, '}')
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::ExactDecimal, layer::SemanticHashLayer)
+    write(buffer, "struct:ExactDecimal{coefficient=integer:", string(value.coefficient),
+        ",exponent=integer:", string(value.exponent), ",negative_zero=bool:",
+        value.negative_zero ? "true" : "false", "}")
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::AbstractString, layer::SemanticHashLayer)
+    write(buffer, "string:")
+    print(buffer, ncodeunits(value))
+    write(buffer, ':', value)
+    return nothing
+end
+
+function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject,
+    value::ProjectId, layer::SemanticHashLayer)
+    write(buffer, "struct:ProjectId{value=")
+    _write_semantic_signature(buffer, project, value.value, layer)
+    write(buffer, '}')
+    return nothing
 end
 
 project_resolved_hash(project::CanonicalProject) =
-    _semantic_digest("aimora-project-resolved-v1", semantic_canonical_form(project, HashResolvedProject))
+    _semantic_project_digest("aimora-project-resolved-v1", project, HashResolvedProject)
 
 project_physics_hash(project::CanonicalProject) =
-    _semantic_digest("aimora-project-physics-v1", semantic_canonical_form(project, HashPhysicalModel))
+    _semantic_project_digest("aimora-project-physics-v1", project, HashPhysicalModel)
 
 project_view_hash(project::CanonicalProject) =
-    _semantic_digest("aimora-project-view-v1", semantic_canonical_form(project, HashViewModel))
+    _semantic_project_digest("aimora-project-view-v1", project, HashViewModel)
 
 function project_semantic_hashes(
     project::CanonicalProject,

@@ -53,6 +53,41 @@ using Test
         @test replay_commands(project, reversed_plan.commands).drawings == distributed.drawings
         @test project_physics_hash(distributed) == project_physics_hash(project)
     end
+    label_id = ProjectId("drawing.annotation.anchor")
+    label = DrawingLabel(ObjectIdentity(label_id), view, layer, point("2.1", "3"),
+        "Aligned annotation", source)
+    annotated = replay_commands(project,
+        plan_drafting_edit(project, ProjectId("action.add.annotation.anchor");
+            additions = CanonicalDrawingRecord[label]).commands)
+    mixed_ids = [ids[1], label_id, ids[3]]
+    for axis in (:x, :y)
+        target = parse_exact_decimal("1.0000000000000000000000000000000001")
+        alignment = plan_drafting_anchor_alignment(annotated,
+            ProjectId("action.align.annotation.anchors"), mixed_ids, axis, target)
+        aligned = replay_commands(annotated, alignment.commands)
+        aligned_label = drawing_record(aligned.drawings, label_id)
+        @test AIMORAProject._drafting_arrangement_coordinate(aligned_label, axis) == target
+        @test aligned_label.text == label.text
+        @test aligned_label.view == label.view && aligned_label.layer == label.layer
+        @test project_physics_hash(aligned) == project_physics_hash(annotated)
+        @test replay_commands(aligned, inverse_commands(annotated, alignment.commands)).drawings == annotated.drawings
+        distribution = plan_drafting_anchor_distribution(annotated,
+            ProjectId("action.distribute.annotation.anchors"), mixed_ids, axis)
+        distributed = replay_commands(annotated, distribution.commands)
+        expected_anchor = axis == :x ? point("5.1", "3") : point("2.1", "5")
+        distributed_label = drawing_record(distributed.drawings, label_id)
+        @test distributed_label.anchor == expected_anchor
+        @test distributed_label.text == label.text
+        @test drawing_record(distributed.drawings, ids[1]).points == records[1].points
+        @test drawing_record(distributed.drawings, ids[3]).points == records[3].points
+        @test project_physics_hash(distributed) == project_physics_hash(annotated)
+        @test replay_commands(distributed, inverse_commands(annotated, distribution.commands)).drawings == annotated.drawings
+        reversed = plan_drafting_anchor_distribution(annotated,
+            ProjectId("action.distribute.annotation.reverse"), reverse(mixed_ids), axis)
+        @test replay_commands(annotated, reversed.commands).drawings == distributed.drawings
+    end
+    @test_throws SemanticValidationError plan_drafting_anchor_distribution(annotated,
+        ProjectId("action.reject.inexact.anchor.spacing"), [ids; label_id], :x)
     @test project_resolved_hash(project) == original_hash
     @test AIMORAProject._drafting_distribution_step(parse_exact_decimal("1"), 8) == parse_exact_decimal("0.125")
     @test AIMORAProject._drafting_distribution_step(parse_exact_decimal("0"), 3) == parse_exact_decimal("0")

@@ -296,6 +296,73 @@ Base.:(==)(left::DrawingBlockDefinition, right::DrawingBlockDefinition) =
     left.base_point == right.base_point &&
     left.provenance == right.provenance
 
+"""One named non-electrical group of direct drafting records in a drawing view."""
+struct DrawingGroup
+    identity::ObjectIdentity
+    view::ProjectId
+    name::String
+    members::CanonicalList{ProjectId}
+    provenance::ProvenanceSource
+
+    function DrawingGroup(
+        identity::ObjectIdentity,
+        view::ProjectId,
+        name::AbstractString,
+        members::AbstractVector{ProjectId},
+        provenance::ProvenanceSource,
+    )
+        copied = _drawing_id_list(
+            members,
+            :duplicate_drawing_group_member,
+            "drawing group repeats a member ID",
+        )
+        0 < length(copied) <= 10_000 ||
+            _semantic_fail(:invalid_drawing_group_members, "drawing group requires one to 10000 members")
+        return new(identity, view, _drawing_text(name, "drawing group name"), copied, provenance)
+    end
+end
+
+Base.:(==)(left::DrawingGroup, right::DrawingGroup) =
+    left.identity == right.identity &&
+    left.view == right.view &&
+    left.name == right.name &&
+    left.members == right.members &&
+    left.provenance == right.provenance
+
+"""One named reusable selection of direct drafting records in a drawing view."""
+struct DrawingSelectionSet
+    identity::ObjectIdentity
+    view::ProjectId
+    name::String
+    members::CanonicalList{ProjectId}
+    provenance::ProvenanceSource
+
+    function DrawingSelectionSet(
+        identity::ObjectIdentity,
+        view::ProjectId,
+        name::AbstractString,
+        members::AbstractVector{ProjectId},
+        provenance::ProvenanceSource,
+    )
+        copied = _drawing_id_list(
+            members,
+            :duplicate_drawing_selection_set_member,
+            "drawing selection set repeats a member ID",
+        )
+        0 < length(copied) <= 10_000 ||
+            _semantic_fail(:invalid_drawing_selection_set_members,
+                "drawing selection set requires one to 10000 members")
+        return new(identity, view, _drawing_text(name, "drawing selection set name"), copied, provenance)
+    end
+end
+
+Base.:(==)(left::DrawingSelectionSet, right::DrawingSelectionSet) =
+    left.identity == right.identity &&
+    left.view == right.view &&
+    left.name == right.name &&
+    left.members == right.members &&
+    left.provenance == right.provenance
+
 """One exact drafting entity contained by a view or reusable block."""
 struct DrawingEntity
     identity::ObjectIdentity
@@ -497,6 +564,35 @@ Base.:(==)(left::DrawingLabel, right::DrawingLabel) =
     left.bound_field == right.bound_field &&
     left.provenance == right.provenance
 
+"""One explicit HTTPS reference attached to a drafting owner in a drawing document."""
+struct DrawingLink
+    identity::ObjectIdentity
+    document::ProjectId
+    owner::ProjectId
+    target::String
+    provenance::ProvenanceSource
+
+    function DrawingLink(identity::ObjectIdentity, document::ProjectId, owner::ProjectId,
+        target::AbstractString, provenance::ProvenanceSource)
+        normalized = _drawing_text(target, "drawing link target")
+        ncodeunits(normalized) <= 2048 && !any(isspace, normalized) &&
+            !any(iscntrl, normalized) || _semantic_fail(:invalid_drawing_link,
+                "Drawing links must contain at most 2048 bytes without whitespace or controls.")
+        startswith(normalized, "https://") || _semantic_fail(:invalid_drawing_link,
+            "Drawing links require an explicit HTTPS target.")
+        authority = first(split(normalized[9:end], r"[/#?]"; limit = 2))
+        occursin(r"^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9](?::[0-9]{1,5})?$", authority) ||
+            _semantic_fail(:invalid_drawing_link,
+                "Drawing link targets require a host without credentials.")
+        return new(identity, document, owner, normalized, provenance)
+    end
+end
+
+Base.:(==)(left::DrawingLink, right::DrawingLink) =
+    left.identity == right.identity && left.document == right.document &&
+    left.owner == right.owner && left.target == right.target &&
+    left.provenance == right.provenance
+
 """One model-space viewport framed on a paper sheet."""
 struct DrawingViewport
     identity::ObjectIdentity
@@ -607,10 +703,13 @@ const CanonicalDrawingRecord = Union{
     DrawingLayer,
     DrawingStyle,
     DrawingBlockDefinition,
+    DrawingGroup,
+    DrawingSelectionSet,
     DrawingEntity,
     DrawingProjection,
     DrawingRoute,
     DrawingLabel,
+    DrawingLink,
     DrawingLock,
 }
 
@@ -642,10 +741,13 @@ struct DrawingWorkspace
     layers::CanonicalList{DrawingLayer}
     styles::CanonicalList{DrawingStyle}
     blocks::CanonicalList{DrawingBlockDefinition}
+    groups::CanonicalList{DrawingGroup}
+    selection_sets::CanonicalList{DrawingSelectionSet}
     entities::CanonicalList{DrawingEntity}
     projections::CanonicalList{DrawingProjection}
     routes::CanonicalList{DrawingRoute}
     labels::CanonicalList{DrawingLabel}
+    links::CanonicalList{DrawingLink}
     locks::CanonicalList{DrawingLock}
 
     function DrawingWorkspace(;
@@ -656,14 +758,21 @@ struct DrawingWorkspace
         layers::AbstractVector{DrawingLayer} = DrawingLayer[],
         styles::AbstractVector{DrawingStyle} = DrawingStyle[],
         blocks::AbstractVector{DrawingBlockDefinition} = DrawingBlockDefinition[],
+        groups::AbstractVector{DrawingGroup} = DrawingGroup[],
+        selection_sets::AbstractVector{DrawingSelectionSet} = DrawingSelectionSet[],
         entities::AbstractVector{DrawingEntity} = DrawingEntity[],
         projections::AbstractVector{DrawingProjection} = DrawingProjection[],
         routes::AbstractVector{DrawingRoute} = DrawingRoute[],
         labels::AbstractVector{DrawingLabel} = DrawingLabel[],
+        links::AbstractVector{DrawingLink} = DrawingLink[],
         locks::AbstractVector{DrawingLock} = DrawingLock[],
     )
-        ordered(items::AbstractVector{T}) where {T} =
-            CanonicalList{T}(sort!(collect(items); by = item -> item.identity.id.value))
+        ids = ProjectId[]
+        function ordered(items::AbstractVector{T}) where {T}
+            copied = sort!(collect(items); by = item -> item.identity.id.value)
+            append!(ids, (item.identity.id for item in copied))
+            return CanonicalList{T}(copied)
+        end
         collections = (
             ordered(documents),
             ordered(views),
@@ -672,19 +781,24 @@ struct DrawingWorkspace
             ordered(layers),
             ordered(styles),
             ordered(blocks),
+            ordered(groups),
+            ordered(selection_sets),
             ordered(entities),
             ordered(projections),
             ordered(routes),
             ordered(labels),
+            ordered(links),
             ordered(locks),
         )
-        ids = ProjectId[]
-        for collection in collections
-            append!(ids, (item.identity.id for item in collection))
-        end
         length(ids) == length(unique(ids)) ||
             _semantic_fail(:duplicate_drawing_id, "drawing workspace repeats a global ID")
-        return new(collections...)
+        return new(
+            getfield(collections, 1), getfield(collections, 2), getfield(collections, 3),
+            getfield(collections, 4), getfield(collections, 5), getfield(collections, 6),
+            getfield(collections, 7), getfield(collections, 8), getfield(collections, 9),
+            getfield(collections, 10), getfield(collections, 11), getfield(collections, 12),
+            getfield(collections, 13), getfield(collections, 14), getfield(collections, 15),
+        )
     end
 end
 
@@ -696,30 +810,32 @@ Base.:(==)(left::DrawingWorkspace, right::DrawingWorkspace) =
     left.layers == right.layers &&
     left.styles == right.styles &&
     left.blocks == right.blocks &&
+    left.groups == right.groups &&
+    left.selection_sets == right.selection_sets &&
     left.entities == right.entities &&
     left.projections == right.projections &&
     left.routes == right.routes &&
     left.labels == right.labels &&
+    left.links == right.links &&
     left.locks == right.locks
 
 function _drawing_records(workspace::DrawingWorkspace)
     records = CanonicalDrawingRecord[]
-    for collection in (
-        workspace.documents,
-        workspace.views,
-        workspace.sheets,
-        workspace.viewports,
-        workspace.layers,
-        workspace.styles,
-        workspace.blocks,
-        workspace.entities,
-        workspace.projections,
-        workspace.routes,
-        workspace.labels,
-        workspace.locks,
-    )
-        append!(records, collection)
-    end
+    append!(records, workspace.documents)
+    append!(records, workspace.views)
+    append!(records, workspace.sheets)
+    append!(records, workspace.viewports)
+    append!(records, workspace.layers)
+    append!(records, workspace.styles)
+    append!(records, workspace.blocks)
+    append!(records, workspace.groups)
+    append!(records, workspace.selection_sets)
+    append!(records, workspace.entities)
+    append!(records, workspace.projections)
+    append!(records, workspace.routes)
+    append!(records, workspace.labels)
+    append!(records, workspace.links)
+    append!(records, workspace.locks)
     return records
 end
 
@@ -728,12 +844,55 @@ drawing_workspace_ids(workspace::DrawingWorkspace) =
     Set(record.identity.id for record in _drawing_records(workspace))
 
 """Resolve one drawing record by stable identity."""
+function _find_drawing_record(collection::CanonicalList{T}, id::ProjectId) where {T<:CanonicalDrawingRecord}
+    lower = 1
+    upper = length(collection)
+    while lower <= upper
+        middle = lower + div(upper - lower, 2)
+        record = collection[middle]
+        candidate = record.identity.id
+        candidate == id && return record
+        if isless(candidate.value, id.value)
+            lower = middle + 1
+        else
+            upper = middle - 1
+        end
+    end
+    return nothing
+end
+
 function drawing_record(workspace::DrawingWorkspace, id::ProjectId)
-    records = _drawing_records(workspace)
-    index = findfirst(record -> record.identity.id == id, records)
-    isnothing(index) &&
-        _semantic_fail(:unknown_drawing_id, "drawing workspace record does not exist")
-    return records[index]
+    record = _find_drawing_record(workspace.documents, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.views, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.sheets, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.viewports, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.layers, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.styles, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.blocks, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.groups, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.selection_sets, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.entities, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.projections, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.routes, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.labels, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.links, id)
+    isnothing(record) || return record
+    record = _find_drawing_record(workspace.locks, id)
+    isnothing(record) || return record
+    _semantic_fail(:unknown_drawing_id, "drawing workspace record does not exist")
 end
 
 function _drawing_changed_aspects(before::T, after::T) where {T<:CanonicalDrawingRecord}
@@ -784,10 +943,15 @@ function _drawing_workspace(records::AbstractVector{<:CanonicalDrawingRecord})
         blocks = DrawingBlockDefinition[
             item for item in records if item isa DrawingBlockDefinition
         ],
+        groups = DrawingGroup[item for item in records if item isa DrawingGroup],
+        selection_sets = DrawingSelectionSet[
+            item for item in records if item isa DrawingSelectionSet
+        ],
         entities = DrawingEntity[item for item in records if item isa DrawingEntity],
         projections = DrawingProjection[item for item in records if item isa DrawingProjection],
         routes = DrawingRoute[item for item in records if item isa DrawingRoute],
         labels = DrawingLabel[item for item in records if item isa DrawingLabel],
+        links = DrawingLink[item for item in records if item isa DrawingLink],
         locks = DrawingLock[item for item in records if item isa DrawingLock],
     )
 end
@@ -995,6 +1159,87 @@ function validate_drawing_workspace(project, workspace::DrawingWorkspace)
             _semantic_fail(:drawing_block_document_missing, "drawing block references unknown document")
     end
 
+    drawing_ids = drawing_workspace_ids(workspace)
+    for group in workspace.groups
+        haskey(views, group.view) ||
+            _semantic_fail(:drawing_group_view_missing, "drawing group references an unknown view")
+        document = views[group.view].document
+        for member_id in group.members
+            member_id in drawing_ids && member_id != group.identity.id ||
+                _semantic_fail(:drawing_group_member_missing, "drawing group references an invalid member")
+            member = drawing_record(workspace, member_id)
+            if member isa DrawingEntity
+                member.container == group.view ||
+                    _semantic_fail(:drawing_group_member_view_mismatch, "drawing group members must belong to its view")
+                isnothing(member.block_definition) ||
+                    _semantic_fail(:drawing_group_block_member, "drawing groups cannot contain block instances")
+                member_document = _drawing_container_document(member.container, views, blocks)
+            elseif member isa DrawingRoute || member isa DrawingLabel
+                member.view == group.view ||
+                    _semantic_fail(:drawing_group_member_view_mismatch, "drawing group members must belong to its view")
+                member_document = views[member.view].document
+            else
+                _semantic_fail(:invalid_drawing_group_member, "drawing groups contain direct drafting records only")
+            end
+            member_document == document ||
+                _semantic_fail(:drawing_group_document_mismatch, "drawing group crosses drawing documents")
+        end
+    end
+
+    for selection_set in workspace.selection_sets
+        haskey(views, selection_set.view) ||
+            _semantic_fail(:drawing_selection_set_view_missing,
+                "drawing selection set references an unknown view")
+        document = views[selection_set.view].document
+        for member_id in selection_set.members
+            member_id in drawing_ids && member_id != selection_set.identity.id ||
+                _semantic_fail(:drawing_selection_set_member_missing,
+                    "drawing selection set references an invalid member")
+            member = drawing_record(workspace, member_id)
+            if member isa DrawingEntity
+                member.container == selection_set.view ||
+                    _semantic_fail(:drawing_selection_set_member_view_mismatch,
+                        "selection set members must belong to its view")
+                isnothing(member.block_definition) ||
+                    _semantic_fail(:drawing_selection_set_block_member,
+                        "selection sets cannot contain block instances")
+                member_document = _drawing_container_document(member.container, views, blocks)
+            elseif member isa DrawingRoute || member isa DrawingLabel
+                member.view == selection_set.view ||
+                    _semantic_fail(:drawing_selection_set_member_view_mismatch,
+                        "selection set members must belong to its view")
+                member_document = views[member.view].document
+            else
+                _semantic_fail(:invalid_drawing_selection_set_member,
+                    "selection sets contain direct drafting records only")
+            end
+            member_document == document ||
+                _semantic_fail(:drawing_selection_set_document_mismatch,
+                    "selection set crosses drawing documents")
+        end
+    end
+
+    linked_owners = Set{ProjectId}()
+    for link in workspace.links
+        haskey(documents, link.document) || _semantic_fail(:drawing_link_document_missing,
+            "Drawing link references an unknown document.")
+        link.owner in drawing_ids || _semantic_fail(:drawing_link_owner_missing,
+            "Drawing link references an unknown owner.")
+        link.owner in linked_owners && _semantic_fail(:duplicate_drawing_link_owner,
+            "One drafting object can have only one external link.")
+        owner = drawing_record(workspace, link.owner)
+        valid_owner = owner isa DrawingEntity ||
+            (owner isa DrawingRoute && isnothing(owner.semantic_connection)) ||
+            (owner isa DrawingLabel && isnothing(owner.bound_owner))
+        valid_owner || _semantic_fail(:invalid_drawing_link_owner,
+            "Only drafting objects may own an external link.")
+        container = owner isa DrawingEntity ? owner.container : owner.view
+        _drawing_container_document(container, views, blocks) == link.document ||
+            _semantic_fail(:drawing_link_document_mismatch,
+                "Drawing link and owner must belong to the same document.")
+        push!(linked_owners, link.owner)
+    end
+
     function validate_appearance(
         view_id::ProjectId,
         layer_id::ProjectId,
@@ -1089,7 +1334,23 @@ function validate_drawing_workspace(project, workspace::DrawingWorkspace)
     end
 
     for label in workspace.labels
-        validate_appearance(label.view, label.layer, label.style)
+        if haskey(blocks, label.view)
+            isnothing(label.bound_owner) ||
+                _semantic_fail(:bound_block_label, "reusable block labels cannot bind electrical owners")
+            document = blocks[label.view].document
+            haskey(layers, label.layer) ||
+                _semantic_fail(:drawing_layer_missing, "block label references unknown layer")
+            layers[label.layer].document == document ||
+                _semantic_fail(:drawing_document_mismatch, "block label and layer belong to different documents")
+            if !isnothing(label.style)
+                haskey(styles, label.style) ||
+                    _semantic_fail(:drawing_style_missing, "block label references unknown style")
+                styles[label.style].document == document ||
+                    _semantic_fail(:drawing_document_mismatch, "block label and style belong to different documents")
+            end
+        else
+            validate_appearance(label.view, label.layer, label.style)
+        end
         !isnothing(label.bound_owner) && label.bound_owner ∉ semantic_ids &&
             _semantic_fail(
                 :drawing_label_owner_missing,

@@ -529,6 +529,11 @@ function _route_records(
     scope::Set{ProjectId},
 )
     positions = Dict(item.semantic_owner => item.position for item in placements)
+    ports = Dict(port.identity.id => port for port in project.graphs.ports)
+    connections = Dict(connection.identity.id => connection for connection in project.graphs.physical_connections)
+    anchors = Dict(request.terminal_anchors)
+    all(id -> haskey(ports, id), keys(anchors)) ||
+        throw(ArgumentError("layout terminal anchor references an unknown canonical port"))
     existing = _unique_dictionary(
         filter(
             route -> route.view == request.view && !isnothing(route.semantic_connection),
@@ -556,12 +561,19 @@ function _route_records(
             points = record.points
         else
             channel = mod(index - 1, 7) - 3
+            connection = connections[edge.connection]
+            offset = get(anchors, connection.port, nothing)
+            source = isnothing(offset) ? positions[edge.source] :
+                translate_drawing_coordinate(positions[edge.source], offset)
             points = _orthogonal_points(
                 positions[edge.source],
                 positions[edge.target],
                 channel,
                 request,
             )
+            if !isnothing(offset)
+                points = _exact_route_endpoints(points, source, positions[edge.target])
+            end
             if isnothing(record)
                 record = DrawingRoute(
                     ObjectIdentity(_generated_id(request, "route", edge.connection)),

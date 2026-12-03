@@ -139,6 +139,7 @@ struct LayoutRequest
     focus::Vector{ProjectId}
     manual_records::Vector{ProjectId}
     node_metrics::Vector{LayoutNodeMetric}
+    terminal_anchors::Vector{Pair{ProjectId,DrawingCoordinate}}
     labels::Vector{LayoutLabelSpec}
     repeated_bays::Vector{RepeatedBaySpec}
     rank_hints::Vector{Pair{ProjectId,Int}}
@@ -156,6 +157,7 @@ function LayoutRequest(
     focus::AbstractVector{ProjectId} = ProjectId[],
     manual_records::AbstractVector{ProjectId} = ProjectId[],
     node_metrics::AbstractVector{LayoutNodeMetric} = LayoutNodeMetric[],
+    terminal_anchors::AbstractVector{Pair{ProjectId,DrawingCoordinate}} = Pair{ProjectId,DrawingCoordinate}[],
     labels::AbstractVector{LayoutLabelSpec} = LayoutLabelSpec[],
     repeated_bays::AbstractVector{RepeatedBaySpec} = RepeatedBaySpec[],
     rank_hints::AbstractVector{<:Pair{ProjectId,<:Integer}} = Pair{ProjectId,Int}[],
@@ -166,6 +168,9 @@ function LayoutRequest(
     normalized_focus = sort!(unique(collect(focus)); by = id -> id.value)
     normalized_manual = sort!(unique(collect(manual_records)); by = id -> id.value)
     normalized_metrics = sort!(collect(node_metrics); by = metric -> metric.semantic_owner.value)
+    normalized_anchors = sort!(collect(terminal_anchors); by = anchor -> first(anchor).value)
+    length(unique(first.(normalized_anchors))) == length(normalized_anchors) ||
+        throw(ArgumentError("layout terminal anchors contain duplicate canonical port identities"))
     normalized_labels = sort!(collect(labels); by = label -> label.semantic_owner.value)
     normalized_bays = sort!(collect(repeated_bays); by = bay -> bay.identity.value)
     normalized_hints = Pair{ProjectId,Int}[
@@ -181,6 +186,7 @@ function LayoutRequest(
         normalized_focus,
         normalized_manual,
         normalized_metrics,
+        normalized_anchors,
         normalized_labels,
         normalized_bays,
         normalized_hints,
@@ -192,6 +198,7 @@ function LayoutRequest(
 end
 
 struct LayoutPlacement
+ 
     semantic_owner::ProjectId
     semantic_projection::ProjectId
     drawing_projection::ProjectId
@@ -246,3 +253,10 @@ struct LayoutResult
     physics_hash_before::ContentDigest
     physics_hash_after::ContentDigest
 end
+
+# Preserve the original positional request API; anchors are optional presentation data.
+LayoutRequest(mode, view, layer, focus, manual_records, node_metrics, labels,
+    repeated_bays, rank_hints, origin_x, origin_y, options, provenance) =
+    LayoutRequest(mode, view, layer, focus, manual_records, node_metrics,
+        Pair{ProjectId,DrawingCoordinate}[], labels, repeated_bays, rank_hints,
+        origin_x, origin_y, options, provenance)

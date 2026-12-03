@@ -17,7 +17,7 @@ inline constexpr std::string_view serviceVersion{
     "0.4.0"
 };
 inline constexpr std::string_view schemaSha256{
-    "c94c6eb57bf6ae27a523827537aa4e8ff2d9123a656a86ffe41485f99cb41c21"
+    "0a78c31060a493e42879a2260e54d2532eb2ed6d1b7d4793cb33a2d3507b7881"
 };
 inline constexpr std::string_view frameMagic{
     "AMR1"
@@ -27,6 +27,7 @@ inline constexpr unsigned char controlFrameKind = 1;
 inline constexpr unsigned char binaryFrameKind = 2;
 
 enum class Method {
+    ProjectCreate,
     ServiceHello,
     ServiceCapabilities,
     ServicePing,
@@ -51,10 +52,11 @@ enum class Method {
 [[nodiscard]] QString methodName(Method method);
 [[nodiscard]] std::optional<Method> parseMethod(QStringView value);
 
-inline constexpr std::array<std::string_view, 13> capabilities{
+inline constexpr std::array<std::string_view, 14> capabilities{
     "artifact.reference",
     "inspector.schema",
     "inspector.transaction",
+    "project.create",
     "project.reference",
     "project.save",
     "request.cancel",
@@ -67,7 +69,9 @@ inline constexpr std::array<std::string_view, 13> capabilities{
     "worker.lifecycle",
 };
 
-inline constexpr std::array<std::string_view, 20> errorCodes{
+inline constexpr std::array<std::string_view, 22> errorCodes{
+    "PROJECT_ALREADY_EXISTS",
+    "PROJECT_CREATE_FAILED",
     "AUTHENTICATION_REQUIRED",
     "AUTHENTICATION_FAILED",
     "PROTOCOL_VERSION_UNSUPPORTED",
