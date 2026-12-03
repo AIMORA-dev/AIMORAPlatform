@@ -156,6 +156,15 @@ using AIMORAService
         @test error isa AIMORAService.ServiceError
         @test error.code == "REVISION_CONFLICT"
 
+        for issues in (Any[], [Dict("message" => "Line one\nLine two")],
+            [Dict("message" => repeat("a", 513))])
+            rejected = SemanticEditProvider(commit = _ -> Dict{String,Any}(
+                "status" => "rejected", "revision" => revision[], "issues" => issues))
+            register_semantic_edit_provider!(state, project_id, rejected)
+            @test_throws "The Julia owner rejected the semantic edit." AIMORAService.dispatch_request!(
+                state, "request-rejected", "semantic.commit", cross_reference)
+        end
+
         AIMORAService.dispatch_request!(
             state,
             "request-close",

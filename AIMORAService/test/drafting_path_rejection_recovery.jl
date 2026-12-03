@@ -198,6 +198,7 @@ using Test
                     else
                         @test failure.code == "SEMANTIC_EDIT_REJECTED"
                         @test only(failure.details["issues"])["code"] == case.code
+                        @test failure.message == only(failure.details["issues"])["message"]
                         @test failure.details["revision"] == revision[]
                     end
                 end

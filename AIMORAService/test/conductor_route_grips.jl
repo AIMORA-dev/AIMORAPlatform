@@ -62,7 +62,8 @@ using AIMORAService, AIMORAProject, Test
         @test edit("edit.undo")["drawing_scene"] == inserted["drawing_scene"]
         @test edit("edit.redo")["drawing_scene"] == original_scene
         before = describe()
-        @test_throws ServiceError edit("modify.move";
+        @test_throws "Connection endpoints are attached to terminals; edit intermediate route bends instead." edit(
+            "modify.move";
             attributes = Dict{String,Any}("path_vertex_index" => "1"),
             points = [[0.0, 0.0], [12.0, 12.0]])
         rejected = describe()

@@ -198,11 +198,19 @@ function _commit_semantic_edit(state, parameters::AbstractDict)
         "Semantic-edit revision conflict.",
         result,
     ))
-    result["status"] == "rejected" && throw(ServiceError(
-        "SEMANTIC_EDIT_REJECTED",
-        "The Julia owner rejected the semantic edit.",
-        result,
-    ))
+    if result["status"] == "rejected"
+        message = "The Julia owner rejected the semantic edit."
+        for issue in get(result, "issues", Any[])
+            issue isa AbstractDict || continue
+            candidate = get(issue, "message", nothing)
+            if candidate isa AbstractString && 0 < ncodeunits(candidate) <= 512 &&
+                !isempty(strip(candidate)) && !any(iscntrl, candidate)
+                message = String(candidate)
+                break
+            end
+        end
+        throw(ServiceError("SEMANTIC_EDIT_REJECTED", message, result))
+    end
     result["status"] == "unavailable" && throw(ServiceError(
         "SEMANTIC_EDIT_UNAVAILABLE",
         "The Julia semantic-edit owner is unavailable.",
