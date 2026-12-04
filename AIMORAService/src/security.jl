@@ -2,23 +2,23 @@
 struct PathPolicy
     allowed_roots::Vector{String}
     max_path_bytes::Int
-end
 
-function PathPolicy(roots::AbstractVector{<:AbstractString}, max_path_bytes::Integer)
-    max_path_bytes >= 256 ||
-        throw(ServiceError("INVALID_REQUEST", "The path limit is too small."))
-    canonical_roots = String[]
-    for root in roots
-        ncodeunits(root) <= max_path_bytes ||
-            throw(ServiceError("PATH_NOT_ALLOWED", "An allowed root exceeds the path limit."))
-        isdir(root) ||
-            throw(ServiceError("PATH_NOT_ALLOWED", "An allowed root does not exist."))
-        push!(canonical_roots, realpath(root))
+    function PathPolicy(roots::AbstractVector{<:AbstractString}, max_path_bytes::Integer)
+        max_path_bytes >= 256 ||
+            throw(ServiceError("INVALID_REQUEST", "The path limit is too small."))
+        canonical_roots = String[]
+        for root in roots
+            ncodeunits(root) <= max_path_bytes ||
+                throw(ServiceError("PATH_NOT_ALLOWED", "An allowed root exceeds the path limit."))
+            isdir(root) ||
+                throw(ServiceError("PATH_NOT_ALLOWED", "An allowed root does not exist."))
+            push!(canonical_roots, realpath(root))
+        end
+        unique!(canonical_roots)
+        isempty(canonical_roots) &&
+            throw(ServiceError("PATH_NOT_ALLOWED", "At least one allowed root is required."))
+        return new(canonical_roots, Int(max_path_bytes))
     end
-    unique!(canonical_roots)
-    isempty(canonical_roots) &&
-        throw(ServiceError("PATH_NOT_ALLOWED", "At least one allowed root is required."))
-    return PathPolicy(canonical_roots, Int(max_path_bytes))
 end
 
 function constant_time_equal(left::AbstractString, right::AbstractString)

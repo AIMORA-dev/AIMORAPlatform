@@ -8,6 +8,21 @@ using Test
         approved = joinpath(root, "approved")
         mkdir(approved)
         policy = AIMORAService.PathPolicy([approved], 4096)
+        @test policy.allowed_roots == [realpath(approved)]
+        @test_throws AIMORAService.ServiceError AIMORAService.PathPolicy(String[], 4096)
+        @test_throws AIMORAService.ServiceError AIMORAService.PathPolicy([approved], 255)
+        if !Sys.iswindows()
+            alias = joinpath(root, "approved-alias")
+            symlink(approved, alias)
+            aliased_policy = AIMORAService.PathPolicy([alias, approved], 4096)
+            @test aliased_policy.allowed_roots == [realpath(approved)]
+            @test AIMORAService.confine_new_project_file(aliased_policy,
+                joinpath(alias, "alias.aimora.yaml")) == joinpath(realpath(approved), "alias.aimora.yaml")
+            outside = joinpath(approved, "outside-alias")
+            symlink(root, outside)
+            @test_throws AIMORAService.ServiceError AIMORAService.confine_new_project_file(
+                aliased_policy, joinpath(outside, "denied.aimora.yaml"))
+        end
         destination = joinpath(approved, "new.aimora.yaml")
         @test AIMORAService.confine_new_project_file(policy, destination) == joinpath(realpath(approved), "new.aimora.yaml")
         @test !ispath(destination)
