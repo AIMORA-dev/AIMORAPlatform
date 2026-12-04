@@ -43,9 +43,24 @@ include("semantic_symbol_fixture.jl")
                 "semantic_ids" => ids, "points" => [], "attributes" => Dict{String,Any}(),
             )).result
         end
+        catalogue_id = "aimora://catalog/system/power.busbar@1.0.0"
+        placement_error = try
+            dispatch_request!(service, "place", "semantic.commit", Dict(
+                "project_id" => opened["project_id"], "base_revision" => opened["revision"],
+                "transaction_id" => "place", "operation" => "equipment.place",
+                "semantic_ids" => [catalogue_id], "points" => [[10, 10]],
+                "attributes" => Dict("catalog_id" => catalogue_id, "assembly" => false),
+            ))
+            nothing
+        catch exception
+            exception
+        end
+        @test placement_error isa ServiceError && placement_error.code == "SEMANTIC_EDIT_UNAVAILABLE"
+        @test placement_error isa ServiceError && occursin("typed terminals", placement_error.message)
         unchanged = edit("layout.initial", opened["revision"])
         @test unchanged["revision"] == opened["revision"]
-        @test !unchanged["can_undo"]
+        @test !unchanged["can_undo"] && !unchanged["can_redo"]
+        @test unchanged["drawing_scene"] == opened["drawing_scene"]
         arranged = edit("layout.full", opened["revision"])
         @test arranged["drawing_scene"] != opened["drawing_scene"]
         @test arranged["can_undo"] && !arranged["can_redo"]

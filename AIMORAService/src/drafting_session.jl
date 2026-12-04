@@ -932,6 +932,10 @@ function _drafting_plan(session::DraftingSession, request)
     project = session.revision.project
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
     operation = request["operation"]
+    operation == "equipment.place" && throw(ServiceError(
+        "SEMANTIC_EDIT_UNAVAILABLE",
+        "This drafting session cannot place catalogue equipment or assemblies. Placement requires canonical equipment and typed terminals.",
+    ))
     points = _drafting_points(request)
     close_path = get(request["attributes"], "close_path", false)
     close_path isa Bool || throw(ServiceError("INVALID_REQUEST", "Path closure must be a boolean."))
