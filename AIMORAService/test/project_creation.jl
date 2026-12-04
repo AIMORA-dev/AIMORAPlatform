@@ -55,4 +55,49 @@ end
         @test isempty(limited_state.semantic_edit_providers)
     end
 end
+
+@testset "new circuit exposes supported placement and retains equipment identity" begin
+    mktempdir() do root
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint = joinpath(root, "study.sock"),
+            session_token = repeat("a", 64), allowed_roots = [root]))
+        send(method, parameters) =
+            AIMORAService.dispatch_request!(state, string(gensym(:equipment)), method, parameters).result
+        path = joinpath(root, "circuit.aimora.yaml")
+        opened = send("project.create", Dict("path" => path, "name" => "Untitled circuit", "mode" => "circuit"))
+        project_id = opened["project_id"]
+        resistor = "aimora://catalog/system/passive.resistor@1.0.0"
+        transformer = "aimora://catalog/system/transformer.two_winding@1.0.0"
+        @test opened["equipment_library"][resistor]["available"]
+        @test !opened["equipment_library"][transformer]["available"]
+        @test !opened["can_run_transient"]
+        @test occursin("step voltage source", opened["transient_readiness"])
+        function edit(operation, revision; entry = nothing)
+            return send("semantic.commit", Dict(
+                "project_id" => project_id, "base_revision" => revision,
+                "transaction_id" => string(gensym(:equipment)), "operation" => operation,
+                "semantic_ids" => isnothing(entry) ? [] : [entry],
+                "points" => isnothing(entry) ? [] : [[10, 20]],
+                "attributes" => isnothing(entry) ? Dict() : Dict("catalog_id" => entry, "assembly" => false)))
+        end
+        @test_throws ServiceError edit("equipment.place", opened["revision"]; entry = transformer)
+        placed = edit("equipment.place", opened["revision"]; entry = resistor)
+        @test placed["can_undo"] && !placed["can_run_transient"]
+        @test only(placed["equipment"])["name"] == "R1"
+        instance = only(placed["drawing_scene"]["symbol_instances"])
+        @test length(instance["electrical_ports"]) == 2
+        undone = edit("edit.undo", placed["revision"])
+        @test isempty(undone["equipment"]) && !undone["modified"]
+        redone = edit("edit.redo", undone["revision"])
+        @test redone["equipment"] == placed["equipment"]
+        @test redone["drawing_scene"] == placed["drawing_scene"]
+        @test send("project.save", Dict("project_id" => project_id,
+            "base_revision" => redone["revision"]))["saved"]
+        send("project.close", Dict("project_id" => project_id))
+        reopened = send("project.open", Dict("path" => path, "mode" => "drafting"))
+        @test reopened["equipment"] == redone["equipment"]
+        @test reopened["drawing_scene"] == redone["drawing_scene"]
+        @test !reopened["modified"]
+    end
+end
+
 end

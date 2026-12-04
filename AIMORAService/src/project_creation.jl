@@ -2,8 +2,10 @@
 _new_drawing_project_id(identity::UUID) = AIMORAProject.ProjectId("project.p" * replace(string(identity), "-" => ""))
 
 function _create_drawing_project!(state::ServiceState, parameters::AbstractDict)
-    all(key -> key in ("path", "name"), keys(parameters)) || throw(ServiceError(
-        "INVALID_REQUEST", "New Drawing accepts only a destination path and project name."))
+    all(key -> key in ("path", "name", "mode"), keys(parameters)) || throw(ServiceError(
+        "INVALID_REQUEST", "New Drawing accepts a destination path, project name, and drawing mode."))
+    mode = get(parameters, "mode", "drafting")
+    mode in ("drafting", "circuit") || throw(ServiceError("INVALID_REQUEST", "Choose drafting or circuit mode."))
     requested_path = _required_string(parameters, "path";
         maximum_bytes = state.configuration.limits.max_path_bytes)
     name = _required_string(parameters, "name"; maximum_bytes = 1024)
@@ -22,7 +24,8 @@ function _create_drawing_project!(state::ServiceState, parameters::AbstractDict)
     metadata = AIMORAProject.ProjectMetadata(
         AIMORAProject.ObjectIdentity(_new_drawing_project_id(identity)),
         name, namespace, v"1.0.0", now(UTC), source)
-    project = AIMORAProject.new_drawing_project(metadata, registry)
+    project = mode == "circuit" ? _new_circuit_drawing(metadata, registry) :
+        AIMORAProject.new_drawing_project(metadata, registry)
     mktempdir(dirname(path); prefix = ".aimora-create-") do staging_root
         staged = joinpath(staging_root, "drawing.aimora.yaml")
         AIMORAProject.save_project(staged, project)

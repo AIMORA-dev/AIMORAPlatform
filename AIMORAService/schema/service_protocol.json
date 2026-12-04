@@ -112,6 +112,12 @@
       "response": "control"
     },
     {
+      "id": "study.run",
+      "cpp_name": "StudyRun",
+      "capability": "study.transient",
+      "response": "control"
+    },
+    {
       "id": "artifact.open",
       "cpp_name": "ArtifactOpen",
       "capability": "artifact.reference",
@@ -170,6 +176,8 @@
     "REVISION_CONFLICT",
     "SEMANTIC_EDIT_UNAVAILABLE",
     "SEMANTIC_EDIT_REJECTED",
+    "STUDY_UNAVAILABLE",
+    "STUDY_REJECTED",
     "INTERNAL_ERROR"
   ]
 }

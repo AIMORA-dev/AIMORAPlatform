@@ -1,0 +1,22 @@
+format_version="1.0"
+id="passive.resistor"
+name="Series resistor"
+asset_class="passive"
+units="grid"
+bounds=["-20","-6","20","6"]
+rotations=[0,90,180,270]
+accessibility="Series resistor with two terminals"
+provenance="AIMORA original"
+license="PolyForm-Noncommercial-1.0.0"
+default_state="normal"
+ports=[{id="in",role="electrical",position=["-20","0"],direction=180},{id="out",role="electrical",position=["20","0"],direction=0}]
+anchors=[{id="placement",role="placement",position=["0","0"]},{id="label",role="label",position=["0","6"]}]
+[styles.primary]
+stroke="#1b2630"
+stroke_width="1"
+fill="none"
+text_role="symbol"
+[states.normal.detail]
+primitives=[{type="polyline",points=[["-20","0"],["-12","0"],["-9","4"],["-6","-4"],["-3","4"],["0","-4"],["3","4"],["6","-4"],["9","4"],["12","0"],["20","0"]],style="primary"}]
+[states.normal.compact]
+primitives=[{type="polyline",points=[["-20","0"],["-12","0"],["-9","4"],["-6","-4"],["-3","4"],["0","-4"],["3","4"],["6","-4"],["9","4"],["12","0"],["20","0"]],style="primary"}]

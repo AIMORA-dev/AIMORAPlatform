@@ -8,7 +8,7 @@ collections = ["system", "user", "project"]
 symbols = [
   "converter.ac_dc", "load.static", "machine.induction_motor", "machine.synchronous_generator",
   "measurement.current_transformer", "measurement.voltage_transformer", "network.cable", "network.overhead_line",
-  "passive.shunt_capacitor", "passive.shunt_reactor", "power.busbar", "power.ground", "power.source", "power.terminal",
+  "passive.inductor", "passive.resistor", "passive.series_rl_branch", "passive.shunt_capacitor", "passive.shunt_reactor", "power.busbar", "power.ground", "power.junction", "power.source", "power.step_voltage_source", "power.terminal",
   "protection.fuse", "protection.surge_arrester", "storage.battery", "switching.circuit_breaker",
   "switching.disconnector", "transformer.two_winding",
 ]

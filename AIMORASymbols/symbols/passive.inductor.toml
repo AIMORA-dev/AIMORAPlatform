@@ -1,0 +1,22 @@
+format_version="1.0"
+id="passive.inductor"
+name="Series inductor"
+asset_class="passive"
+units="grid"
+bounds=["-20","-6","20","6"]
+rotations=[0,90,180,270]
+accessibility="Series inductor with two terminals"
+provenance="AIMORA original"
+license="PolyForm-Noncommercial-1.0.0"
+default_state="normal"
+ports=[{id="in",role="electrical",position=["-20","0"],direction=180},{id="out",role="electrical",position=["20","0"],direction=0}]
+anchors=[{id="placement",role="placement",position=["0","0"]},{id="label",role="label",position=["0","6"]}]
+[styles.primary]
+stroke="#1b2630"
+stroke_width="1"
+fill="none"
+text_role="symbol"
+[states.normal.detail]
+primitives=[{type="line",from=["-20","0"],to=["-8","0"],style="primary"},{type="arc",center=["-6","0"],radius="2",start=0,sweep=180,style="primary"},{type="arc",center=["-2","0"],radius="2",start=0,sweep=180,style="primary"},{type="arc",center=["2","0"],radius="2",start=0,sweep=180,style="primary"},{type="arc",center=["6","0"],radius="2",start=0,sweep=180,style="primary"},{type="line",from=["8","0"],to=["20","0"],style="primary"}]
+[states.normal.compact]
+primitives=[{type="line",from=["-20","0"],to=["-8","0"],style="primary"},{type="arc",center=["-6","0"],radius="2",start=0,sweep=180,style="primary"},{type="arc",center=["-2","0"],radius="2",start=0,sweep=180,style="primary"},{type="arc",center=["2","0"],radius="2",start=0,sweep=180,style="primary"},{type="arc",center=["6","0"],radius="2",start=0,sweep=180,style="primary"},{type="line",from=["8","0"],to=["20","0"],style="primary"}]

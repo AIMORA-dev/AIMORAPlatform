@@ -1,6 +1,29 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 const _DraftingInspection = AIMORA.InspectionCore
-const _DRAFTING_RATING_FIELD = "rating.nameplate.rating"
+
+function _engineering_decimal_text(exact; shift = 0)
+    exponent = exact.exponent + shift
+    digits = string(abs(exact.coefficient))
+    -8 <= exponent <= 8 && length(digits) <= 16 ||
+        return string(exact.coefficient, "e", exponent)
+    sign = exact.coefficient < 0 || exact.negative_zero ? "-" : ""
+    point = length(digits) + exponent
+    if point <= 0
+        return sign * "0." * repeat("0", -point) * digits
+    elseif point >= length(digits)
+        return sign * digits * repeat("0", point - length(digits))
+    end
+    return sign * digits[1:point] * "." * digits[point+1:end]
+end
+
+function _drafting_engineering_value(quantity)
+    number, unit = quantity.value, quantity.unit.value
+    number isa AIMORAProject.ExactDecimal || return string(number, " ", unit)
+    unit == "H" && return _engineering_decimal_text(number; shift = 3) * " mH"
+    unit == "F" && return _engineering_decimal_text(number; shift = 6) * " µF"
+    unit == "ohm" && return _engineering_decimal_text(number) * " Ω"
+    return _engineering_decimal_text(number) * " " * unit
+end
 
 function _drafting_rating_history_available(entries, asset_id)
     isempty(entries) && return false
@@ -30,7 +53,8 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     asset = project.asset_library.assets[asset_index]
     equipment_class = asset.asset_type.name.value
     general = [("asset.id", "Equipment ID", asset_id),
-        ("asset.type", "Equipment type", equipment_class)]
+        ("asset.type", "Equipment type", equipment_class),
+        ("asset.name", "Designator", AIMORAProject._circuit_device_name(project, asset))]
     if !isnothing(asset.catalog)
         target = asset.catalog.catalog.target
         catalogue_id = target isa AIMORAProject.LocalReferenceTarget ? target.id.value : target.id.uri
@@ -38,7 +62,7 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     end
     terminals = [port.identity.id.value for port in project.graphs.ports if port.owner == asset.identity.id]
     ratings = Tuple{String,String,String}[]
-    editable_rating = false
+    editable_ratings = Set{String}()
     for property in asset.common
         value = property.value
         value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} || continue
@@ -52,11 +76,20 @@ function _drafting_inspection_document(session::DraftingSession, identity)
             prefix = scalar.negative_zero ? "-" : ""
             string(prefix, scalar.numerator, "/", scalar.denominator)
         end
-        if session.inline_updates && AIMORAProject._editable_apparent_power_rating(property)
-            editable_rating = true
-            push!(ratings, (_DRAFTING_RATING_FIELD, "Rated apparent power (MVA)", text))
+        path = "rating." * name
+        spec = session.inline_updates ? AIMORAProject._editable_engineering_field(asset, property) : nothing
+        if isnothing(spec)
+            label = name == "electrical.inductance" ? "Inductance" :
+                name == "electrical.capacitance" ? "Capacitance" :
+                name == "electrical.step_voltage" ? "Step voltage" :
+                name == "electrical.length" ? "Length" : name
+            rendered = startswith(name, "electrical.") ? _drafting_engineering_value(quantity) :
+                string(text, " ", quantity.unit.value)
+            push!(ratings, (path, label, rendered))
         else
-            push!(ratings, ("rating." * name, name, string(text, " ", quantity.unit.value)))
+            push!(editable_ratings, path)
+            pushfirst!(ratings, (path, spec.label,
+                name == "electrical.resistance" ? _engineering_decimal_text(quantity.value) : text))
         end
     end
     fields = Dict(
@@ -77,7 +110,7 @@ function _drafting_inspection_document(session::DraftingSession, identity)
                 available = false, unavailable_reason = "This drawing does not provide an inspection adapter for this section."))
         else
             definitions = [_DraftingInspection.InspectionField(; path, label, kind = :text,
-                read_only = !(editable_rating && path == _DRAFTING_RATING_FIELD))
+                read_only = !(path in editable_ratings))
                 for (path, label, _) in entries]
             merge!(values, Dict(path => value for (path, _, value) in entries))
             push!(sections, _DraftingInspection.InspectionSection(; id = section, title, fields = definitions))
@@ -119,12 +152,13 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
     if operation == "inspector.change_rating"
         edits = request["edits"]
         length(edits) == 1 || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
-            "Edit one declared apparent power nameplate rating at a time."))
+            "Edit one declared engineering value at a time."))
         edit = only(edits)
-        edit["path"] == _DRAFTING_RATING_FIELD && edit["value"] isa AbstractString &&
+        startswith(edit["path"], "rating.") && edit["value"] isa AbstractString &&
             isempty(get(edit, "display_unit", "")) || throw(ServiceError(
-                "INSPECTOR_EDIT_UNAVAILABLE", "This drawing supports a fixed-unit apparent power rating edit."))
+                "INSPECTOR_EDIT_UNAVAILABLE", "Use the declared engineering value in its fixed unit."))
         attributes["rating"] = edit["value"]
+        attributes["field"] = chop(edit["path"]; head = length("rating."), tail = 0)
         push!(owners, asset_id)
     else
         entries = operation == "edit.undo" ? session.history.undo : session.history.redo
@@ -139,13 +173,14 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
         return Dict{String,Any}("status" => updated["status"], "base_revision" => revision,
             "revision" => string(session.revision_number), "issues" => updated["issues"])
     end
-    return Dict{String,Any}(
+    return merge(_drafting_study_description(session.revision.project), Dict{String,Any}(
         "status" => "accepted", "base_revision" => revision,
         "revision" => string(session.revision_number), "issues" => updated["issues"],
         "affected_model_paths" => [asset_id], "affected_view_ids" => [session.view.value],
         "invalidated_result_ids" => String[],
         "drawing_revision" => updated["revision"], "project_id" => request["project_id"],
-        "modified" => updated["modified"], "can_undo" => updated["can_undo"], "can_redo" => updated["can_redo"])
+        "modified" => updated["modified"], "can_undo" => updated["can_undo"], "can_redo" => updated["can_redo"],
+        "drawing_scene" => updated["drawing_scene"]))
 end
 
 function _drafting_inspection_provider(session::DraftingSession)

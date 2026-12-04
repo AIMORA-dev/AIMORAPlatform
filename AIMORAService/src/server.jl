@@ -384,6 +384,11 @@ function _dispatch_application_request!(
         return ServiceReply(result = Base.inferencebarrier(_history_inspection)(state, parameters, :redo))
     elseif method == "semantic.commit"
         return ServiceReply(result = Base.inferencebarrier(_commit_semantic_edit)(state, parameters))
+    elseif method == "study.run"
+        _, provider = _semantic_edit_provider(state, parameters)
+        isnothing(provider.run_study) &&
+            throw(ServiceError("STUDY_UNAVAILABLE", "The project has no registered study provider."))
+        return ServiceReply(result = Base.inferencebarrier(provider.run_study)(parameters))
     elseif method == "artifact.open"
         return ServiceReply(result = Base.inferencebarrier(_open_artifact!)(state, parameters))
     elseif method == "result.window"

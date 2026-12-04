@@ -100,7 +100,8 @@ function plan_equipment_placement(
     asset::CanonicalAsset,
     ports::AbstractVector{SemanticPort},
     semantic_projection::ViewProjection,
-    drawing_projection::DrawingProjection,
+    drawing_projection::DrawingProjection;
+    record::Union{Nothing,CanonicalRecord} = nothing,
 )
     isempty(ports) && _semantic_fail(
         :equipment_without_ports,
@@ -119,7 +120,12 @@ function plan_equipment_placement(
         "drawing projection must explicitly name the semantic view projection",
     )
     commands = ProjectCommand[]
-    push!(commands, _semantic_sld_command(action, 1, "asset", AddAssetPatch(asset)))
+    if !isnothing(record)
+        record.identity.id == asset.identity.id ||
+            _semantic_fail(:equipment_record_identity_mismatch, "The equipment record must belong to the placed asset.")
+        push!(commands, _semantic_sld_command(action, 1, "record", AddRecordPatch(record)))
+    end
+    push!(commands, _semantic_sld_command(action, length(commands) + 1, "asset", AddAssetPatch(asset)))
     for (index, port) in enumerate(ports)
         push!(commands, _semantic_sld_command(action, index + 1, "port", AddGraphElementPatch(port)))
     end
@@ -141,39 +147,81 @@ end
 
 const _APPARENT_POWER_NAMEPLATE_PATH = FieldPath("nameplate.rating")
 
-function _editable_apparent_power_rating(property::AssetProperty)
-    property.path == _APPARENT_POWER_NAMEPLATE_PATH || return false
+function _editable_engineering_field(asset::CanonicalAsset, property::AssetProperty)
     value = property.value
-    return value isa PhysicalValue{ScalarQuantity} && isnothing(value.uncertainty) &&
-        value.quantity.value isa ExactDecimal && value.quantity.unit == UnitId("MVA") &&
-        isnothing(value.quantity.base) && value.quantity.orientation == OrientationScalar
+    value isa PhysicalValue{ScalarQuantity} && isnothing(value.uncertainty) &&
+        value.quantity.value isa ExactDecimal && isnothing(value.quantity.base) &&
+        value.quantity.orientation == OrientationScalar || return nothing
+    if property.path == _APPARENT_POWER_NAMEPLATE_PATH && value.quantity.unit == UnitId("MVA")
+        return (label = "Rated apparent power (MVA)", description = "apparent power rating",
+            invalid = :invalid_apparent_power_rating)
+    end
+    if asset.asset_type in (_series_rlc_type(_SERIES_RLC_TYPES.branch), _series_rlc_type("asset.resistor")) &&
+        property.path == _SERIES_RESISTANCE_PATH && value.quantity.unit == UnitId("ohm")
+        return (label = "Series resistance (Ω)", description = "series resistance",
+            invalid = :invalid_series_resistance)
+    end
+    if asset.asset_type == _series_rlc_type("asset.power_cable") &&
+        property.path == FieldPath("electrical.length") && value.quantity.unit == UnitId("m")
+        return (label = "Cable length (m)", description = "cable length", invalid = :invalid_cable_length)
+    end
+    return nothing
 end
 
-function _plan_apparent_power_rating_edit(project::CanonicalProject, action::ProjectId,
-    owner::ProjectId, text::AbstractString)
+function _plan_equipment_placement_replay(project::CanonicalProject, action::ProjectId, commands)
+    replay = ProjectCommand[]
+    for command in commands
+        patch = command.patch
+        allowed = if patch isa Union{AddRecordPatch,RemoveRecordPatch,AddAssetPatch,RemoveAssetPatch}
+            true
+        elseif patch isa AddGraphElementPatch
+            patch.element isa Union{SemanticPort,ViewProjection}
+        elseif patch isa RemoveGraphElementPatch
+            patch.kind in (GraphPortElement, GraphViewProjectionElement)
+        elseif patch isa ConnectGraphPatch
+            patch.connection isa PhysicalConnection
+        elseif patch isa DisconnectGraphPatch
+            patch.kind == PhysicalConnectionElement
+        elseif patch isa AddDrawingRecordPatch
+            patch.record isa Union{DrawingProjection,DrawingRoute,DrawingLabel}
+        elseif patch isa RemoveDrawingRecordPatch
+            drawing_record(project.drawings, patch.owner) isa Union{DrawingProjection,DrawingRoute,DrawingLabel}
+        else
+            false
+        end
+        allowed || _semantic_fail(:invalid_equipment_history, "History may only replay the retained placement.")
+        push!(replay, _semantic_sld_command(action, length(replay) + 1, "equipment_history", patch))
+    end
+    return _semantic_sld_plan(project, replay; physical_topology_changed = true)
+end
+
+function _plan_engineering_field_edit(project::CanonicalProject, action::ProjectId,
+    owner::ProjectId, path::FieldPath, text::AbstractString)
     asset = canonical_asset(project, owner)
-    index = findfirst(_editable_apparent_power_rating, asset.common)
-    isnothing(index) && _semantic_fail(:unsupported_apparent_power_rating,
-        "This asset has no editable apparent power nameplate rating in MVA.")
+    index = findfirst(property -> property.path == path, asset.common)
+    spec = isnothing(index) ? nothing : _editable_engineering_field(asset, asset.common[index])
+    isnothing(spec) && _semantic_fail(:unsupported_engineering_field,
+        "This asset does not declare the requested editable field in its supported unit.")
     previous = asset.common[index].value
     exact = parse_exact_decimal(strip(text))
-    exact.coefficient > 0 || _semantic_fail(:invalid_apparent_power_rating,
-        "The apparent power rating must be greater than zero.")
+    exact.coefficient > 0 || _semantic_fail(spec.invalid,
+        "The $(spec.description) must be greater than zero.")
     exact == previous.quantity.value && return nothing
     provenance = ProvenanceSource(ProjectId(action.value * ".input"),
-        "User-entered apparent power rating", previous.provenance.licence)
+        "User-entered $(spec.description)", previous.provenance.licence)
     quantity = ScalarQuantity(exact, previous.quantity.unit, previous.quantity.orientation)
-    property = AssetProperty(_APPARENT_POWER_NAMEPLATE_PATH, PhysicalValue(quantity, provenance), provenance)
-    command = _semantic_sld_command(action, 1, "rating", SetAssetCommonPropertyPatch(owner, property))
+    property = AssetProperty(path, PhysicalValue(quantity, provenance), provenance)
+    command = _semantic_sld_command(action, 1, "engineering_value", SetAssetCommonPropertyPatch(owner, property))
     return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
 end
 
-function _plan_apparent_power_rating_replay(project::CanonicalProject, action::ProjectId, commands)
-    length(commands) == 1 || _semantic_fail(:invalid_rating_history, "Expected one retained rating change.")
+function _plan_engineering_field_replay(project::CanonicalProject, action::ProjectId, commands)
+    length(commands) == 1 || _semantic_fail(:invalid_rating_history, "Expected one retained engineering edit.")
     patch = only(commands).patch
-    patch isa SetAssetCommonPropertyPatch && _editable_apparent_power_rating(patch.property) ||
-        _semantic_fail(:invalid_rating_history, "History may only replay the retained apparent power rating.")
-    command = _semantic_sld_command(action, 1, "rating_history", patch)
+    patch isa SetAssetCommonPropertyPatch &&
+        !isnothing(_editable_engineering_field(canonical_asset(project, patch.owner), patch.property)) ||
+        _semantic_fail(:invalid_rating_history, "History may only replay the retained engineering edit.")
+    command = _semantic_sld_command(action, 1, "engineering_history", patch)
     return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
 end
 
@@ -186,9 +234,10 @@ function plan_typed_conductor(
     routes::AbstractVector{DrawingRoute};
     junction_projection::Union{Nothing,Tuple{ViewProjection,DrawingProjection}} = nothing,
 )
-    length(connections) >= 2 || _semantic_fail(
+    existing_node = findfirst(item -> item.identity.id == node.identity.id, project.graphs.nodes)
+    length(connections) >= (isnothing(existing_node) ? 2 : 1) || _semantic_fail(
         :insufficient_conductor_connections,
-        "a direct conductor or junction requires at least two explicit port connections",
+        "A new conductor requires two terminals and an existing junction requires one new terminal.",
     )
     all(connection -> connection.node == node.identity.id, connections) || _semantic_fail(
         :conductor_node_mismatch,
@@ -215,7 +264,6 @@ function plan_typed_conductor(
     )
 
     commands = ProjectCommand[]
-    existing_node = findfirst(item -> item.identity.id == node.identity.id, project.graphs.nodes)
     if isnothing(existing_node)
         push!(commands, _semantic_sld_command(action, 1, "node", AddGraphElementPatch(node)))
     elseif project.graphs.nodes[existing_node] != node
@@ -260,6 +308,23 @@ function _plan_direct_conductor(project::CanonicalProject, action::ProjectId, vi
         _semantic_fail(:invalid_direct_conductor_ports, "Choose two distinct registered terminals.")
     length(points) >= 2 && all(left != right for (left, right) in zip(points, Iterators.drop(points, 1))) ||
         _semantic_fail(:invalid_direct_conductor_geometry, "Choose distinct consecutive conductor points.")
+    junctions = Dict(node.identity.id => node for node in project.graphs.nodes)
+    if count(id -> haskey(junctions, id), port_ids) == 1
+        node_first = haskey(junctions, first(port_ids))
+        junction = junctions[port_ids[node_first ? 1 : 2]]
+        port = _find_port(project.graphs, port_ids[node_first ? 2 : 1])
+        port.domain == junction.domain && port.carriers == junction.carriers ||
+            _semantic_fail(:incompatible_direct_conductor_ports, "Choose a terminal compatible with the junction.")
+        any(connection -> connection.port == port.identity.id, project.graphs.physical_connections) &&
+            _semantic_fail(:connected_direct_conductor_port, "The selected terminal already has a connection.")
+        connection = PhysicalConnection(ObjectIdentity(ProjectId(action.value * ".connection")),
+            port.identity.id, junction.identity.id, [CarrierMapping(carrier, carrier) for carrier in port.carriers],
+            view.provenance)
+        route = DrawingRoute(ObjectIdentity(ProjectId(action.value * ".route")),
+            view.identity.id, layer, node_first ? reverse(collect(points)) : collect(points),
+            view.provenance; semantic_connection = connection.identity.id)
+        return plan_typed_conductor(project, action, junction, [connection], [route])
+    end
     from, to = [_find_port(project.graphs, id) for id in port_ids]
     from.domain in (electrical_ac_domain(), electrical_dc_domain()) &&
         from.domain == to.domain && from.carriers == to.carriers ||

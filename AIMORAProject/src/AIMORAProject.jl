@@ -759,6 +759,7 @@ export SemanticSldEditPlan,
     plan_cross_reference_label,
     plan_cross_reference_detachment,
     plan_equipment_placement,
+    series_rlc_study_input,
     plan_physical_asset_deletion,
     plan_projection_edit,
     plan_projection_removal,
@@ -806,6 +807,7 @@ include("dependency_analysis.jl")
 include("layered_validation.jl")
 include("transactions.jl")
 include("semantic_sld_editing.jl")
+include("series_rlc_study.jl")
 include("drafting_edits.jl")
 include("drafting_curves.jl")
 include("drafting_reflections.jl")

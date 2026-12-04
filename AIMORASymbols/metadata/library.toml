@@ -103,3 +103,33 @@ content_sha256 = "d194ded22c53647033bf236493c41908e554ae404ecf09784233225c59f495
 id = "transformer.two_winding"
 path = "symbols/transformer.two_winding.toml"
 source_sha256 = "084628b8f9491a3df601c1020eae30a258c4868466e425e3f1a07e55ae1a83dd"
+
+[[symbols]]
+content_sha256 = "30f927309b13a3f97c4f3a8eb8ed1db1db8c49b70ebce49f6ec84122c155a1ea"
+id = "passive.series_rl_branch"
+path = "symbols/passive.series_rl_branch.toml"
+source_sha256 = "34aef49ea3711e4066499014481b4b6d6d431125e146e55e7f1c1f02ab40a9a7"
+
+[[symbols]]
+content_sha256 = "d4d204de092724d29124c365e71b6787514f4baf8265a8b6b56bcd78502e8176"
+id = "power.step_voltage_source"
+path = "symbols/power.step_voltage_source.toml"
+source_sha256 = "07f0e685dd617331e22c358a2fe2cf1d005f0c4dcecbb3a80ddc0f671ac8bbfa"
+
+[[symbols]]
+content_sha256 = "1ba99d224089052a1eb9f7976794bbb3cc103fd05ca4abf2f75dbcbceea6f485"
+id = "passive.resistor"
+path = "symbols/passive.resistor.toml"
+source_sha256 = "6fd68dad7750eb31b78ec885958b40168b302b5e1c71e584f10a726586a87d77"
+
+[[symbols]]
+content_sha256 = "cb640d44889dbbf705d42971bc6bf200e3fae75469195ff6a9f8eb2de8504c3c"
+id = "passive.inductor"
+path = "symbols/passive.inductor.toml"
+source_sha256 = "430e2993bb587e5c2f1b7f59bbb70eb065df20d459961628d7159e88d5546669"
+
+[[symbols]]
+content_sha256 = "4355ec5cac9c6f79392fb7cf08560101717a74c536bca07052525b15b7c1d37b"
+id = "power.junction"
+path = "symbols/power.junction.toml"
+source_sha256 = "07ddd243338e99201107a8086747cd89a278e50cc5e883a7bac2c87400927403"

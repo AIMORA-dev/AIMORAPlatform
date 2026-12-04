@@ -56,8 +56,11 @@ function register_drafting_session!(
     provider = SemanticEditProvider(
         commit = request -> _commit_drafting!(session, request),
         describe = () -> merge(_drafting_description(session),
-            Dict("can_save" => endswith(lowercase(registered_path), ".aimora.yaml"))),
+            Dict("can_save" => endswith(lowercase(registered_path), ".aimora.yaml"),
+                "equipment_catalog" => AIMORACatalogs.native_equipment_library_document(; authoring = true),
+                "equipment_library" => _drafting_equipment_library(session))),
         save = parameters -> _save_drafting_session!(state, String(project_id), session, registered_path, parameters),
+        run_study = parameters -> _run_drafting_study(session, parameters),
     )
     register_semantic_edit_provider!(state, project_id, provider)
     if !haskey(state.inspection_providers, String(project_id))
@@ -90,6 +93,12 @@ const _DRAFTING_EQUIPMENT_SYMBOLS = Dict(
     for entry in AIMORACatalogs.equipment_terminal_inventory()
 )
 
+const _DRAFTING_MODEL_SYMBOLS = Dict(
+    AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.source) => "power.step_voltage_source",
+    AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.branch) => "passive.series_rl_branch",
+    AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.capacitor) => "passive.shunt_capacitor",
+)
+
 function _drafting_projection_symbol_id(asset, node)
     if !isnothing(node) &&
             node.domain in (AIMORAProject.electrical_ac_domain(), AIMORAProject.electrical_dc_domain())
@@ -97,9 +106,14 @@ function _drafting_projection_symbol_id(asset, node)
     end
     isnothing(asset) && return nothing
     binding = asset.catalog
-    isnothing(binding) && return nothing
+    isnothing(binding) && return get(_DRAFTING_MODEL_SYMBOLS, asset.asset_type, nothing)
     target = binding.catalog.target
     target isa AIMORAProject.GlobalReferenceTarget || return nothing
+    authored = get(_AUTHORING_SPECIFICATIONS, target.id.uri, nothing)
+    if !isnothing(authored) && binding.version == v"1.0.0" &&
+        binding.content_hash == _authoring_digest(authored) && asset.asset_type == _authoring_type(authored.model)
+        return authored.symbol
+    end
     binding.version == v"1.0.0" &&
         binding.content_hash.sha256 == _DRAFTING_EQUIPMENT_CATALOG_HASH &&
         endswith(target.id.uri, "@" * string(binding.version)) || return nothing
@@ -236,6 +250,13 @@ function _drafting_scene(project, view_id, limits)
     graph_projections = Dict(item.identity.id => item for item in project.graphs.view_projections)
     semantic_assets = Dict(item.identity.id => item for item in project.asset_library.assets)
     semantic_nodes = Dict(item.identity.id => item for item in project.graphs.nodes)
+    circuit_drafting = any(asset -> !isnothing(asset.catalog) &&
+        any(spec -> asset.asset_type == _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS)),
+        project.asset_library.assets)
+    connection_counts = Dict{AIMORAProject.ProjectId,Int}()
+    for connection in project.graphs.physical_connections
+        connection_counts[connection.node] = get(connection_counts, connection.node, 0) + 1
+    end
     physical_ports = Set(port.identity.id for port in project.graphs.ports
         if port.domain.family == AIMORAProject.PhysicalGraph)
     port_count = 0
@@ -337,6 +358,11 @@ function _drafting_scene(project, view_id, limits)
                     item[property.name.value == "property.font_bold" ? "font_bold" : "font_italic"] = property.value
                 end
             end
+        end
+        if record isa AIMORAProject.DrawingEntity && record.kind.value == "entity.line" &&
+            (circuit_drafting || any(layer -> layer.identity.id == record.layer && !layer.printable, project.drawings.layers))
+            get!(item, "stroke_pattern", "dash")
+            get!(item, "stroke_width", 0.6)
         end
         push!(items, item)
     end
@@ -606,8 +632,13 @@ function _drafting_scene(project, view_id, limits)
             continue
         end
         owner_id = semantic_projection.semantic_owner
-        symbol_id = _drafting_projection_symbol_id(
-            get(semantic_assets, owner_id, nothing), get(semantic_nodes, owner_id, nothing))
+        node = get(semantic_nodes, owner_id, nothing)
+        symbol_id = if !isnothing(node) && isempty(projection.terminal_bindings) &&
+            get(connection_counts, owner_id, 0) >= 2
+            "power.junction"
+        else
+            _drafting_projection_symbol_id(get(semantic_assets, owner_id, nothing), node)
+        end
         symbol = isnothing(symbol_id) ? nothing : get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
         if isnothing(symbol) || any(binding -> binding.symbol != symbol.id ||
                 !any(port -> port.id == binding.visual_port, symbol.ports), projection.terminal_bindings)
@@ -650,6 +681,26 @@ function _drafting_scene(project, view_id, limits)
             port_count <= min(limits.max_semantic_points, 100_000) || throw(ServiceError(
                 "RESOURCE_TOO_LARGE", "The electrical terminal display budget was exceeded."))
             instance["electrical_ports"] = ports
+        elseif haskey(semantic_nodes, owner_id)
+            instance["electrical_ports"] = [Dict("id" => owner_id.value,
+                "point" => display_point(projection.position))]
+        end
+        asset = get(semantic_assets, owner_id, nothing)
+        if !isnothing(asset) && !isnothing(asset.catalog) &&
+            any(spec -> asset.asset_type == _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS))
+            designator = AIMORAProject._circuit_device_name(project, asset)
+            quantities = [_drafting_engineering_value(property.value.quantity)
+                for property in asset.common if property.value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity}]
+            caption = isempty(quantities) ? designator : designator * " · " * join(quantities, ", ")
+            x, y = display_point(projection.position)
+            offset = symbol.id in ("passive.resistor", "passive.inductor", "network.cable") ? (-18, 19) : (14, 4)
+            label_id = AIMORAProject.ProjectId(projection.identity.id.value * ".value_label")
+            label = AIMORAProject.DrawingLabel(AIMORAProject.ObjectIdentity(label_id), view_id,
+                projection.layer, projection.position, caption, projection.provenance;
+                bound_owner = owner_id, bound_field = "id")
+            add_item(label, "text", AIMORAProject.DrawingCoordinate[];
+                text = caption, rendered_points = [[x + offset[1], y + offset[2]]])
+            items[end]["font_point_size"] = 9
         end
         push!(symbol_instances, instance)
     end
@@ -685,6 +736,16 @@ function _drafting_link_descriptions(project, view_id, limits)
     return rows
 end
 
+function _drafting_equipment_rows(project, view)
+    owners = Dict(record.identity.id => record.semantic_owner for record in project.graphs.view_projections)
+    drawn = Dict(owners[item.semantic_projection] => item.identity.id.value
+        for item in project.drawings.projections if item.view == view && haskey(owners, item.semantic_projection))
+    return [Dict("owner_id" => asset.identity.id.value,
+        "projection_id" => get(drawn, asset.identity.id, ""),
+        "name" => AIMORAProject._circuit_device_name(project, asset),
+        "model" => asset.asset_type.name.value) for asset in project.asset_library.assets]
+end
+
 function _drafting_description(session::DraftingSession)
     layers = _drafting_layer_descriptions(session.revision.project, session.view, session.limits)
     description = Dict{String,Any}(
@@ -713,7 +774,13 @@ function _drafting_description(session::DraftingSession)
     append!(description["edit_operations"], ["measure.distance", "measure.area"])
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
+    if session.inline_updates &&
+        !isnothing(AIMORAProject.drawing_record(session.revision.project.drawings, session.view).semantic_view)
+        push!(description["edit_operations"], "conductor.connect")
+    end
     append!(description["edit_operations"], sort!(collect(keys(_DRAFTING_LAYOUT_MODES))))
+    merge!(description, _drafting_study_description(session.revision.project))
+    description["equipment"] = _drafting_equipment_rows(session.revision.project, session.view)
     return _bounded_drafting_response(session, description)
 end
 
@@ -896,11 +963,21 @@ function _drafting_direct_conductor_plan(session::DraftingSession, action, selec
         "Choose a visible layer before creating a conductor."))
     physical_ports = Set(port.identity.id for port in project.graphs.ports
         if port.domain.family == AIMORAProject.PhysicalGraph)
+    nodes = Set(node.identity.id for node in project.graphs.nodes)
+    junctions = Dict(item.identity.id => item.semantic_owner for item in project.graphs.view_projections
+        if item.semantic_owner in nodes)
     matches = [Tuple{AIMORAProject.ProjectId,AIMORAProject.DrawingCoordinate}[] for _ in 1:2]
     endpoint_pixels = (first(points), last(points))
     display(point) = (parse(Float64, string(point.x)), parse(Float64, string(point.y)))
     for projection in project.drawings.projections
         projection.view == session.view && projection.layer in visible_layers || continue
+        junction = get(junctions, projection.semantic_projection, nothing)
+        if !isnothing(junction)
+            for endpoint in eachindex(endpoint_pixels)
+                display(projection.position) == display(endpoint_pixels[endpoint]) || continue
+                push!(matches[endpoint], (junction, projection.position))
+            end
+        end
         any(binding -> binding.terminal in physical_ports, projection.terminal_bindings) || continue
         offsets = try
             _drafting_projection_terminal_offsets(project, projection)
@@ -932,11 +1009,8 @@ function _drafting_plan(session::DraftingSession, request)
     project = session.revision.project
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
     operation = request["operation"]
-    operation == "equipment.place" && throw(ServiceError(
-        "SEMANTIC_EDIT_UNAVAILABLE",
-        "This drafting session cannot place catalogue equipment or assemblies. Placement requires canonical equipment and typed terminals.",
-    ))
     points = _drafting_points(request)
+    operation == "equipment.place" && return _drafting_equipment_placement(session, action, request, points)
     close_path = get(request["attributes"], "close_path", false)
     close_path isa Bool || throw(ServiceError("INVALID_REQUEST", "Path closure must be a boolean."))
     if close_path
@@ -953,8 +1027,8 @@ function _drafting_plan(session::DraftingSession, request)
     if operation == "inspector.change_rating"
         session.inline_updates && length(selection) == 1 && isempty(points) ||
             throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE", "Rating edits require one asset in an inline project."))
-        return AIMORAProject._plan_apparent_power_rating_edit(project, action, only(selection),
-            request["attributes"]["rating"])
+        return AIMORAProject._plan_engineering_field_edit(project, action, only(selection),
+            AIMORAProject.FieldPath(request["attributes"]["field"]), request["attributes"]["rating"])
     end
     layout_mode = get(_DRAFTING_LAYOUT_MODES, operation, nothing)
     if !isnothing(layout_mode)
@@ -1213,7 +1287,8 @@ function _drafting_plan(session::DraftingSession, request)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
         entry.kind == :layout && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
         entry.kind == :conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
-        entry.kind == :rating && return AIMORAProject._plan_apparent_power_rating_replay(project, action, commands)
+        entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
+        entry.kind == :rating && return AIMORAProject._plan_engineering_field_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
     if operation in ("modify.explode_paths", "modify.join_lines")
@@ -1685,6 +1760,22 @@ function _drafting_plan(session::DraftingSession, request)
         return AIMORAProject.plan_drafting_translation(project, action, selection, points[1], points[2])
     elseif operation == "modify.erase"
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Erase does not accept points."))
+        if session.inline_updates && length(selection) == 1
+            selected = only(selection)
+            index = findfirst(item -> item.identity.id == selected, project.drawings.projections)
+            owner = if isnothing(index)
+                selected
+            else
+                projection = project.drawings.projections[index]
+                only(item.semantic_owner for item in project.graphs.view_projections
+                    if item.identity.id == projection.semantic_projection)
+            end
+            find_asset = findfirst(item -> item.identity.id == owner, project.asset_library.assets)
+            if !isnothing(find_asset) && any(spec -> project.asset_library.assets[find_asset].asset_type ==
+                    _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS))
+                return AIMORAProject.plan_physical_asset_deletion(project, action, owner)
+            end
+        end
         return AIMORAProject.plan_drafting_edit(project, action; removals = selection)
     end
     throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE", "This session does not implement the requested edit."))
@@ -1731,6 +1822,8 @@ function _commit_drafting!(session::DraftingSession, request)
             :layout
         elseif operation == "conductor.connect"
             :conductor
+        elseif operation == "equipment.place" || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
+            :equipment
         elseif operation == "inspector.change_rating"
             :rating
         else
@@ -1775,6 +1868,8 @@ function _commit_drafting!(session::DraftingSession, request)
             "can_redo" => request["operation"] == "edit.undo" ? true :
                 request["operation"] == "edit.redo" ? length(session.history.redo) > 1 : false,
         )
+        merge!(result, _drafting_study_description(revision.project))
+        result["equipment"] = _drafting_equipment_rows(revision.project, session.view)
         isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)
         _bounded_drafting_response(session, result)
         if request["operation"] == "edit.undo"
