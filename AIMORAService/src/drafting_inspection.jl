@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 const _DraftingInspection = AIMORA.InspectionCore
+const _DRAFTING_RATING_FIELD = "rating.nameplate.rating"
+
+function _drafting_rating_history_available(entries, asset_id)
+    isempty(entries) && return false
+    entry = last(entries)
+    return entry.kind == :rating && only(entry.forward).patch.owner.value == asset_id
+end
 
 function _drafting_inspection_document(session::DraftingSession, identity)
     project = session.revision.project
@@ -31,6 +38,7 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     end
     terminals = [port.identity.id.value for port in project.graphs.ports if port.owner == asset.identity.id]
     ratings = Tuple{String,String,String}[]
+    editable_rating = false
     for property in asset.common
         value = property.value
         value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} || continue
@@ -44,7 +52,12 @@ function _drafting_inspection_document(session::DraftingSession, identity)
             prefix = scalar.negative_zero ? "-" : ""
             string(prefix, scalar.numerator, "/", scalar.denominator)
         end
-        push!(ratings, ("rating." * name, name, string(text, " ", quantity.unit.value)))
+        if session.inline_updates && AIMORAProject._editable_apparent_power_rating(property)
+            editable_rating = true
+            push!(ratings, (_DRAFTING_RATING_FIELD, "Rated apparent power (MVA)", text))
+        else
+            push!(ratings, ("rating." * name, name, string(text, " ", quantity.unit.value)))
+        end
     end
     fields = Dict(
         "general" => general,
@@ -63,7 +76,8 @@ function _drafting_inspection_document(session::DraftingSession, identity)
             push!(sections, _DraftingInspection.InspectionSection(; id = section, title,
                 available = false, unavailable_reason = "This drawing does not provide an inspection adapter for this section."))
         else
-            definitions = [_DraftingInspection.InspectionField(; path, label, kind = :text, read_only = true)
+            definitions = [_DraftingInspection.InspectionField(; path, label, kind = :text,
+                read_only = !(editable_rating && path == _DRAFTING_RATING_FIELD))
                 for (path, label, _) in entries]
             merge!(values, Dict(path => value for (path, _, value) in entries))
             push!(sections, _DraftingInspection.InspectionSection(; id = section, title, fields = definitions))
@@ -73,13 +87,70 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     target = _DraftingInspection.InspectionIdentity(; project_id = identity["project_id"],
         asset_id, projection_id, view_id = session.view.value,
         equipment_class)
-    return _DraftingInspection.inspection_document(
+    document = _DraftingInspection.inspection_document(
         _DraftingInspection.InspectionSession(target, schema, values; revision = session.revision_number))
+    document["undo_available"] = _drafting_rating_history_available(session.history.undo, asset_id)
+    document["redo_available"] = _drafting_rating_history_available(session.history.redo, asset_id)
+    return document
+end
+
+function _drafting_rating_asset_is_visible(session::DraftingSession, asset_id)
+    project = session.revision.project
+    visible_layers = Set(layer.identity.id for layer in project.drawings.layers if layer.visible)
+    projections = Set(projection.semantic_projection for projection in project.drawings.projections
+        if projection.view == session.view && projection.layer in visible_layers)
+    return any(projection -> projection.identity.id in projections &&
+        projection.semantic_owner.value == asset_id, project.graphs.view_projections)
+end
+
+function _drafting_inspection_edit(session::DraftingSession, request, operation)
+    revision = string(session.revision_number)
+    request["base_revision"] == revision || return Dict{String,Any}(
+        "status" => "conflict", "base_revision" => request["base_revision"],
+        "revision" => revision, "issues" => Any[])
+    session.inline_updates || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
+        "This drawing exposes equipment inspection without engineering edits."))
+    asset_id = request["asset_id"]
+    get(request, "asset_ids", [asset_id]) == [asset_id] &&
+        _drafting_rating_asset_is_visible(session, asset_id) || throw(ServiceError(
+            "INSPECTOR_EDIT_UNAVAILABLE", "Choose one registered asset in the active drawing."))
+    attributes = Dict{String,Any}()
+    owners = String[]
+    if operation == "inspector.change_rating"
+        edits = request["edits"]
+        length(edits) == 1 || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
+            "Edit one declared apparent power nameplate rating at a time."))
+        edit = only(edits)
+        edit["path"] == _DRAFTING_RATING_FIELD && edit["value"] isa AbstractString &&
+            isempty(get(edit, "display_unit", "")) || throw(ServiceError(
+                "INSPECTOR_EDIT_UNAVAILABLE", "This drawing supports a fixed-unit apparent power rating edit."))
+        attributes["rating"] = edit["value"]
+        push!(owners, asset_id)
+    else
+        entries = operation == "edit.undo" ? session.history.undo : session.history.redo
+        _drafting_rating_history_available(entries, asset_id) || throw(ServiceError(
+            "INSPECTOR_EDIT_UNAVAILABLE", "There is no retained rating edit for this asset in that direction."))
+    end
+    updated = _commit_drafting!(session, Dict{String,Any}(
+        "base_revision" => drafting_revision(session), "transaction_id" => string(uuid4()),
+        "operation" => operation, "semantic_ids" => owners, "points" => Any[],
+        "attributes" => attributes))
+    if updated["status"] != "accepted"
+        return Dict{String,Any}("status" => updated["status"], "base_revision" => revision,
+            "revision" => string(session.revision_number), "issues" => updated["issues"])
+    end
+    return Dict{String,Any}(
+        "status" => "accepted", "base_revision" => revision,
+        "revision" => string(session.revision_number), "issues" => updated["issues"],
+        "affected_model_paths" => [asset_id], "affected_view_ids" => [session.view.value],
+        "invalidated_result_ids" => String[],
+        "drawing_revision" => updated["revision"], "project_id" => request["project_id"],
+        "modified" => updated["modified"], "can_undo" => updated["can_undo"], "can_redo" => updated["can_redo"])
 end
 
 function _drafting_inspection_provider(session::DraftingSession)
-    unavailable(_) = throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
-        "This drawing exposes equipment inspection without engineering edits."))
     return InspectionProvider(; describe = identity -> _drafting_inspection_document(session, identity),
-        commit = unavailable, undo = unavailable, redo = unavailable)
+        commit = request -> _drafting_inspection_edit(session, request, "inspector.change_rating"),
+        undo = request -> _drafting_inspection_edit(session, request, "edit.undo"),
+        redo = request -> _drafting_inspection_edit(session, request, "edit.redo"))
 end

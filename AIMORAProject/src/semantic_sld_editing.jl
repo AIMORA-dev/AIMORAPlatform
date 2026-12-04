@@ -139,6 +139,44 @@ function plan_equipment_placement(
     return _semantic_sld_plan(project, commands; physical_topology_changed = true)
 end
 
+const _APPARENT_POWER_NAMEPLATE_PATH = FieldPath("nameplate.rating")
+
+function _editable_apparent_power_rating(property::AssetProperty)
+    property.path == _APPARENT_POWER_NAMEPLATE_PATH || return false
+    value = property.value
+    return value isa PhysicalValue{ScalarQuantity} && isnothing(value.uncertainty) &&
+        value.quantity.value isa ExactDecimal && value.quantity.unit == UnitId("MVA") &&
+        isnothing(value.quantity.base) && value.quantity.orientation == OrientationScalar
+end
+
+function _plan_apparent_power_rating_edit(project::CanonicalProject, action::ProjectId,
+    owner::ProjectId, text::AbstractString)
+    asset = canonical_asset(project, owner)
+    index = findfirst(_editable_apparent_power_rating, asset.common)
+    isnothing(index) && _semantic_fail(:unsupported_apparent_power_rating,
+        "This asset has no editable apparent power nameplate rating in MVA.")
+    previous = asset.common[index].value
+    exact = parse_exact_decimal(strip(text))
+    exact.coefficient > 0 || _semantic_fail(:invalid_apparent_power_rating,
+        "The apparent power rating must be greater than zero.")
+    exact == previous.quantity.value && return nothing
+    provenance = ProvenanceSource(ProjectId(action.value * ".input"),
+        "User-entered apparent power rating", previous.provenance.licence)
+    quantity = ScalarQuantity(exact, previous.quantity.unit, previous.quantity.orientation)
+    property = AssetProperty(_APPARENT_POWER_NAMEPLATE_PATH, PhysicalValue(quantity, provenance), provenance)
+    command = _semantic_sld_command(action, 1, "rating", SetAssetCommonPropertyPatch(owner, property))
+    return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
+end
+
+function _plan_apparent_power_rating_replay(project::CanonicalProject, action::ProjectId, commands)
+    length(commands) == 1 || _semantic_fail(:invalid_rating_history, "Expected one retained rating change.")
+    patch = only(commands).patch
+    patch isa SetAssetCommonPropertyPatch && _editable_apparent_power_rating(patch.property) ||
+        _semantic_fail(:invalid_rating_history, "History may only replay the retained apparent power rating.")
+    command = _semantic_sld_command(action, 1, "rating_history", patch)
+    return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
+end
+
 """Plan explicit port-to-node connections and display routes; coordinates never imply connectivity."""
 function plan_typed_conductor(
     project::CanonicalProject,

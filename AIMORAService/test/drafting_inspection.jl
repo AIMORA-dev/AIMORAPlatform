@@ -54,4 +54,74 @@ include("semantic_symbol_fixture.jl")
     end
 end
 
+
+@testset "Compact inspection rating shares canonical save and history" begin
+    fixture = semantic_symbol_fixture()
+    mktempdir() do directory
+        project = fixture.project
+        path = joinpath(directory, "rating.aimora.yaml")
+        @test save_project(path, project).value !== nothing
+        before_bytes = read(path)
+        service = ServiceState(ServiceConfiguration(endpoint = joinpath(directory, "inspect.sock"),
+            session_token = repeat("a", 64), allowed_roots = [directory]))
+        dispatch(method, params) =
+            dispatch_request!(service, string(gensym(:inspect)), method, params).result
+        opened = dispatch("project.open", Dict("path" => path, "mode" => "drafting"))
+        project_id = opened["project_id"]
+        asset_id = fixture.asset.identity.id.value
+        targets = Dict("project_id" => project_id, "asset_id" => asset_id,
+            "projection_id" => fixture.projection.identity.id.value, "view_id" => opened["drawing_view_id"])
+        describe() = dispatch("inspector.describe", targets)
+        rating_path = "rating.nameplate.rating"
+        rating(doc) = doc["values"][rating_path]["value"]
+        function submit(operation, revision; value = nothing)
+            params = Dict{String,Any}("project_id" => project_id, "asset_id" => asset_id,
+                "base_revision" => revision)
+            isnothing(value) || (params["edits"] = [Dict("path" => rating_path, "value" => value)])
+            return dispatch(operation, params)
+        end
+        before = describe()
+        @test rating(before) == "1e2"
+        @test !only(field["read_only"] for section in before["sections"]
+            for field in section["fields"] if field["path"] == rating_path)
+        invalid = try
+            submit("inspector.commit", before["revision"]; value = "0")
+            nothing
+        catch error
+            error
+        end
+        @test invalid isa ServiceError && invalid.code == "INSPECTOR_VALIDATION_REJECTED"
+        @test only(invalid.details["issues"])["code"] == "invalid_apparent_power_rating"
+        @test describe() == before
+        @test read(path) == before_bytes
+
+        accepted = submit("inspector.commit", before["revision"]; value = "101.25")
+        @test accepted["status"] == "accepted"
+        @test accepted["modified"] && accepted["can_undo"]
+        @test rating(describe()) == "10125e-2"
+        @test_throws "revision conflict" submit("inspector.commit", before["revision"]; value = "102")
+        @test describe()["revision"] == accepted["revision"]
+        undone = submit("inspector.undo", accepted["revision"])
+        @test !undone["modified"]
+        @test rating(describe()) == "1e2"
+        redone = submit("inspector.redo", undone["revision"])
+        @test rating(describe()) == "10125e-2"
+        @test read(path) == before_bytes
+        @test dispatch("project.save", Dict("project_id" => project_id,
+            "base_revision" => redone["drawing_revision"]))["saved"]
+
+        reopened = open_project(path).value.project
+        @test reopened.graphs == project.graphs
+        @test reopened.drawings == project.drawings
+        @test reopened.records == project.records
+        rated = only(item for item in canonical_asset(reopened, fixture.asset.identity.id).common
+            if item.path == FieldPath("nameplate.rating"))
+        @test rated.value.quantity.value == parse_exact_decimal("101.25")
+        @test rated.value.quantity.unit == UnitId("MVA")
+        dispatch("project.close", Dict("project_id" => project_id))
+        dispatch("project.open", Dict("path" => path, "mode" => "drafting"))
+        @test rating(describe()) == "10125e-2"
+    end
+end
+
 end

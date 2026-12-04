@@ -946,6 +946,12 @@ function _drafting_plan(session::DraftingSession, request)
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
     operation == "conductor.connect" && return _drafting_direct_conductor_plan(session, action, selection, points)
+    if operation == "inspector.change_rating"
+        session.inline_updates && length(selection) == 1 && isempty(points) ||
+            throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE", "Rating edits require one asset in an inline project."))
+        return AIMORAProject._plan_apparent_power_rating_edit(project, action, only(selection),
+            request["attributes"]["rating"])
+    end
     layout_mode = get(_DRAFTING_LAYOUT_MODES, operation, nothing)
     if !isnothing(layout_mode)
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Automatic layout does not accept drawing points."))
@@ -1201,8 +1207,9 @@ function _drafting_plan(session::DraftingSession, request)
         isempty(history) && throw(ServiceError("DRAFTING_HISTORY_EMPTY", "No retained drawing edit is available."))
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
-        entry.layout && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
-        entry.conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
+        entry.kind == :layout && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
+        entry.kind == :conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
+        entry.kind == :rating && return AIMORAProject._plan_apparent_power_rating_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
     if operation in ("modify.explode_paths", "modify.join_lines")
@@ -1715,10 +1722,18 @@ function _commit_drafting!(session::DraftingSession, request)
                 "invalidations" => String[], "issues" => Any[])))
         end
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
+        operation = request["operation"]
+        history_kind = if haskey(_DRAFTING_LAYOUT_MODES, operation)
+            :layout
+        elseif operation == "conductor.connect"
+            :conductor
+        elseif operation == "inspector.change_rating"
+            :rating
+        else
+            :drawing
+        end
         history_entry = history_operation ? nothing : DraftingHistoryEntry(plan.commands,
-            AIMORAProject.inverse_commands(session.revision.project, plan.commands);
-            layout = haskey(_DRAFTING_LAYOUT_MODES, request["operation"]),
-            conductor = request["operation"] == "conductor.connect")
+            AIMORAProject.inverse_commands(session.revision.project, plan.commands); kind = history_kind)
         transaction = AIMORAProject.begin_project_transaction(session.revision)
         if plan isa AIMORAProject.SemanticSldEditPlan
             AIMORAProject.apply_semantic_sld_edit!(transaction, plan)
@@ -1734,13 +1749,17 @@ function _commit_drafting!(session::DraftingSession, request)
             transaction, session.revision, session.revision.source_hash,
             AIMORAProject.project_resolved_hash(transaction.working), provenance,
         )
+        invalidations = ["views"]
+        for (scope, name) in ((AIMORAProject.InvalidateStudyResults, "study_results"),
+                (AIMORAProject.InvalidateWorkflowResults, "workflow_results"))
+            any(impact -> scope in impact.scopes, plan.invalidations) && push!(invalidations, name)
+        end
         result = Dict{String,Any}(
             "status" => "accepted", "revision" => "sha256:" * revision.id.sha256,
             "modified" => revision.resolved_hash != session.saved_resolved_hash,
             "changed_owner_ids" => [id.value for id in plan.changed_owners],
             "affected_view_ids" => [session.view.value],
-            "invalidations" => plan isa AIMORAProject.SemanticSldEditPlan && plan.physical_topology_changed ?
-                ["views", "study_results", "workflow_results"] : ["views"], "issues" => Any[],
+            "invalidations" => invalidations, "issues" => Any[],
             "drawing_scene" => _drafting_scene(revision.project, session.view, session.limits),
             "drawing_layers" => _drafting_layer_descriptions(revision.project, session.view, session.limits),
             "drawing_blocks" => _drafting_block_descriptions(revision.project, session.view, session.limits),
