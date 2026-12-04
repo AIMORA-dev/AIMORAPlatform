@@ -171,9 +171,41 @@ plan_projection_edit(
     replacement::DrawingProjection,
 ) = _plan_drawing_replacement(project, action, "projection", replacement)
 
-"""Translate one existing equipment projection using exact view coordinates only."""
+function _route_with_moved_terminal(route::DrawingRoute, terminal::DrawingCoordinate)
+    points = collect(route.points)
+    previous = points[1]
+    next = points[2]
+    terminal == next && _semantic_fail(:degenerate_conductor_route,
+        "Moving the terminal would collapse its route into the adjacent point.")
+    if terminal.x != next.x && terminal.y != next.y
+        if previous.x == next.x
+            insert!(points, 2, DrawingCoordinate(terminal.x, next.y))
+        elseif previous.y == next.y
+            insert!(points, 2, DrawingCoordinate(next.x, terminal.y))
+        end
+    end
+    points[1] = terminal
+    return DrawingRoute(route.identity, route.view, route.layer, points, route.provenance;
+        semantic_connection = route.semantic_connection, style = route.style)
+end
+
+function _projection_terminal_connections(project::CanonicalProject, projection::DrawingProjection)
+    terminals = Set(binding.terminal for binding in projection.terminal_bindings)
+    return Dict(connection.identity.id => connection.port
+        for connection in project.graphs.physical_connections if connection.port in terminals)
+end
+
+function _same_route_binding(original::DrawingRoute, replacement::DrawingRoute)
+    return original.identity == replacement.identity && original.view == replacement.view &&
+        original.layer == replacement.layer && original.style == replacement.style &&
+        original.provenance == replacement.provenance &&
+        original.semantic_connection == replacement.semantic_connection
+end
+
+"""Translate an equipment projection and its explicitly bound conductor endpoints."""
 function plan_projection_edit(project::CanonicalProject, action::ProjectId,
-    projection::DrawingProjection, start::DrawingCoordinate, destination::DrawingCoordinate)
+    projection::DrawingProjection, start::DrawingCoordinate, destination::DrawingCoordinate;
+    terminal_offsets::AbstractDict{ProjectId,DrawingCoordinate} = Dict{ProjectId,DrawingCoordinate}())
     start == destination && _semantic_fail(:noop_projection_edit,
         "projection movement requires a changed destination")
     delta = DrawingCoordinate(
@@ -184,7 +216,54 @@ function plan_projection_edit(project::CanonicalProject, action::ProjectId,
         projection.semantic_projection, projection.layer,
         translate_drawing_coordinate(projection.position, delta), projection.rotation_degrees,
         projection.scale, projection.provenance; terminal_bindings = collect(projection.terminal_bindings))
-    return plan_projection_edit(project, action, replacement)
+    isempty(projection.terminal_bindings) && return plan_projection_edit(project, action, replacement)
+    connections = _projection_terminal_connections(project, projection)
+    other_terminals = Set(binding.terminal
+        for other in project.drawings.projections
+        if other.view == projection.view && other.identity.id != projection.identity.id
+        for binding in other.terminal_bindings)
+    commands = [_semantic_sld_command(action, 1, "projection", ReplaceDrawingRecordPatch(replacement))]
+    for route in project.drawings.routes
+        route.view == projection.view && haskey(connections, route.semantic_connection) || continue
+        terminal_id = connections[route.semantic_connection]
+        terminal_id in other_terminals && _semantic_fail(:ambiguous_projection_terminal,
+            "Terminal $(terminal_id.value) has more than one visual projection in this view.")
+        offset = get(terminal_offsets, terminal_id, nothing)
+        isnothing(offset) && _semantic_fail(:projection_terminal_anchor_required,
+            "The registered visual anchor for terminal $(terminal_id.value) is required to move its route.")
+        terminal = translate_drawing_coordinate(replacement.position, offset)
+        first(route.points) == terminal && continue
+        updated_route = _route_with_moved_terminal(route, terminal)
+        push!(commands, _semantic_sld_command(action, length(commands) + 1,
+            "route", ReplaceDrawingRecordPatch(updated_route)))
+    end
+    return _semantic_sld_plan(project, commands; physical_topology_changed = false)
+end
+
+function _plan_projection_history(project::CanonicalProject, action::ProjectId, commands, projection)
+    connections = _projection_terminal_connections(project, projection)
+    replay = ProjectCommand[]
+    for command in commands
+        patch = command.patch
+        patch isa ReplaceDrawingRecordPatch || _semantic_fail(:invalid_projection_history,
+            "Projection history may only replace the moved projection and its attached routes.")
+        replacement = patch.record
+        if replacement isa DrawingProjection
+            replacement.identity == projection.identity || _semantic_fail(:invalid_projection_history,
+                "Projection history requires one moved projection.")
+        else
+            replacement isa DrawingRoute && replacement.view == projection.view &&
+                haskey(connections, replacement.semantic_connection) ||
+                _semantic_fail(:invalid_projection_history,
+                    "Projection history may only restore routes attached to the moved projection.")
+            original = drawing_record(project.drawings, replacement.identity.id)
+            original isa DrawingRoute && _same_route_binding(original, replacement) ||
+                _semantic_fail(:invalid_projection_history,
+                    "Projection history may not change route ownership or connectivity.")
+        end
+        push!(replay, _semantic_sld_command(action, length(replay) + 1, "projection_history", patch))
+    end
+    return _semantic_sld_plan(project, replay; physical_topology_changed = false)
 end
 
 """Plan a view-only conductor-handle edit without changing its bound connection."""

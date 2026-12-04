@@ -5,24 +5,6 @@ struct SchematicRepresentationDiagnostic
     message::String
 end
 
-function _symbol_coordinate_decimal(value::Rational)
-    divisor = denominator(value)
-    twos = 0
-    fives = 0
-    while iseven(divisor)
-        divisor = div(divisor, 2)
-        twos += 1
-    end
-    while divisor % 5 == 0
-        divisor = div(divisor, 5)
-        fives += 1
-    end
-    divisor == 1 || throw(ArgumentError("Symbol terminal coordinate has no exact finite-decimal drawing representation."))
-    digits = max(twos, fives)
-    coefficient = numerator(value) * big(2)^(digits - twos) * big(5)^(digits - fives)
-    return parse_exact_decimal(string(coefficient, "e", -digits))
-end
-
 """Bind an explicit canonical terminal to a registered visual port without inferring connectivity."""
 function registered_terminal_anchor(terminal::ProjectId, symbol::AIMORASymbols.SymbolDefinition,
     symbol_port::AbstractString; rotation_degrees::Integer = 0,
@@ -31,8 +13,7 @@ function registered_terminal_anchor(terminal::ProjectId, symbol::AIMORASymbols.S
         (scale.coefficient * big(10)^scale.exponent) // big(1) :
         scale.coefficient // big(10)^(-scale.exponent)
     anchor = AIMORASymbols.symbol_terminal_anchor(symbol, symbol_port; rotation_degrees, scale = ratio)
-    return terminal => DrawingCoordinate(_symbol_coordinate_decimal(anchor.position.x.value),
-        _symbol_coordinate_decimal(anchor.position.y.value))
+    return terminal => DrawingCoordinate(anchor.position.x.value, anchor.position.y.value)
 end
 
 function _exact_route_endpoints(points, source::DrawingCoordinate, target::DrawingCoordinate)

@@ -3,6 +3,8 @@ using Test, AIMORAProject, AIMORALayout
 import AIMORACatalogs, SHA
 
 @testset "Canonical catalogue selects registered schematic symbols" begin
+    @test_throws ArgumentError DrawingCoordinate(1 // 0, 0 // 1)
+    @test_throws ArgumentError DrawingCoordinate(1 // 3, 0 // 1)
     fixture = include(joinpath(pkgdir(AIMORAProject), "examples", "canonical_assets.jl"))
     base = fixture.project
     hash = bytes2hex(SHA.sha256(read(joinpath(pkgdir(AIMORACatalogs), "equipment", "system.toml"))))

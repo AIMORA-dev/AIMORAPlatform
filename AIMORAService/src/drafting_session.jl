@@ -89,6 +89,40 @@ function _drafting_projection_symbol_id(asset, node)
     return get(_DRAFTING_EQUIPMENT_SYMBOLS, target.id.uri, nothing)
 end
 
+function _drafting_projection_terminal_offsets(project, projection)
+    offsets = Dict{AIMORAProject.ProjectId,AIMORAProject.DrawingCoordinate}()
+    isempty(projection.terminal_bindings) && return offsets
+    owner = only(record.semantic_owner for record in project.graphs.view_projections
+        if record.identity.id == projection.semantic_projection)
+    asset = findfirst(record -> record.identity.id == owner, project.asset_library.assets)
+    node = findfirst(record -> record.identity.id == owner, project.graphs.nodes)
+    symbol_id = _drafting_projection_symbol_id(
+        isnothing(asset) ? nothing : project.asset_library.assets[asset],
+        isnothing(node) ? nothing : project.graphs.nodes[node])
+    symbol = isnothing(symbol_id) ? nothing : get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
+    rotation = AIMORAProject.exact_rational(projection.rotation_degrees)
+    scale = AIMORAProject.exact_rational(projection.scale)
+    isnothing(symbol) && throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "This projection has no registered symbol for its declared terminals."))
+    isone(rotation.denominator) || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "A projection with declared terminals requires a registered quarter-turn rotation."))
+    for binding in projection.terminal_bindings
+        binding.symbol == symbol.id || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+            "Terminal $(binding.terminal.value) does not match the projection's registered symbol."))
+        anchor = try
+            AIMORASymbols.symbol_terminal_anchor(symbol, binding.visual_port;
+                rotation_degrees = Int(mod(rotation.numerator, 360)),
+                scale = scale.numerator // scale.denominator)
+        catch error
+            error isa ArgumentError || rethrow()
+            throw(ServiceError("SEMANTIC_EDIT_REJECTED", error.msg))
+        end
+        offsets[binding.terminal] = AIMORAProject.DrawingCoordinate(anchor.position.x.value,
+            anchor.position.y.value)
+    end
+    return offsets
+end
+
 function _drawing_symbol_number(value::AbstractString)
     parts = split(value, '/'; limit = 2)
     numerator = parse(BigInt, parts[1])
@@ -802,7 +836,10 @@ function _drafting_plan(session::DraftingSession, request)
                 "Choose one explicit projection; this asset has multiple representations in the active view."))
             length(points) == 2 || throw(ServiceError("INVALID_REQUEST",
                 "Projection movement requires an origin and destination."))
-            return AIMORAProject.plan_projection_edit(project, action, only(projections), points[1], points[2])
+            projection = only(projections)
+            terminal_offsets = _drafting_projection_terminal_offsets(project, projection)
+            return AIMORAProject.plan_projection_edit(project, action, projection,
+                points[1], points[2]; terminal_offsets)
         end
     end
     if operation == "modify.move" && length(selection) == 1
@@ -1032,13 +1069,6 @@ function _drafting_plan(session::DraftingSession, request)
         isempty(history) && throw(ServiceError("DRAFTING_HISTORY_EMPTY", "No retained drawing edit is available."))
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
-        if length(commands) == 1
-            patch = only(commands).patch
-            if patch isa AIMORAProject.ReplaceDrawingRecordPatch &&
-                patch.record isa AIMORAProject.DrawingProjection
-                return AIMORAProject.plan_projection_edit(project, action, patch.record)
-            end
-        end
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
     if operation in ("modify.explode_paths", "modify.join_lines")

@@ -47,6 +47,28 @@ struct DrawingCoordinate
     y::ExactDecimal
 end
 
+function _drawing_coordinate_decimal(value::Rational)
+    divisor = denominator(value)
+    iszero(divisor) && throw(ArgumentError("Drawing coordinates must be finite."))
+    twos = 0
+    fives = 0
+    while iseven(divisor)
+        divisor = div(divisor, 2)
+        twos += 1
+    end
+    while divisor % 5 == 0
+        divisor = div(divisor, 5)
+        fives += 1
+    end
+    divisor == 1 || throw(ArgumentError("The coordinate has no exact finite-decimal drawing representation."))
+    digits = max(twos, fives)
+    coefficient = numerator(value) * big(2)^(digits - twos) * big(5)^(digits - fives)
+    return parse_exact_decimal(string(coefficient, "e", -digits))
+end
+
+DrawingCoordinate(x::Rational, y::Rational) =
+    DrawingCoordinate(_drawing_coordinate_decimal(x), _drawing_coordinate_decimal(y))
+
 Base.:(==)(left::DrawingCoordinate, right::DrawingCoordinate) =
     left.x == right.x && left.y == right.y
 

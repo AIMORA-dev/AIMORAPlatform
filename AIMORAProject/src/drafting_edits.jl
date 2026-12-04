@@ -37,6 +37,15 @@ end
 
 """Replan a retained drawing-only command batch against the current canonical project."""
 function plan_drafting_command_replay(project::CanonicalProject, action::ProjectId, commands)
+    projections = [command.patch.record for command in commands
+        if command.patch isa ReplaceDrawingRecordPatch && command.patch.record isa DrawingProjection]
+    if !isempty(projections)
+        length(projections) == 1 || _semantic_fail(:invalid_projection_history,
+            "Drawing history may move only one electrical projection at a time.")
+        projection = only(projections)
+        return length(commands) == 1 ? plan_projection_edit(project, action, projection) :
+            _plan_projection_history(project, action, commands, projection)
+    end
     if length(commands) == 1
         patch = only(commands).patch
         if patch isa ReplaceDrawingRecordPatch && patch.record isa DrawingRoute &&
