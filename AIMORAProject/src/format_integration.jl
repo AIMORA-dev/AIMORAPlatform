@@ -1224,12 +1224,16 @@ end
 
 """Open a compact or directory project through AIMORAFormats and return an exact initial revision."""
 function open_project(path::AbstractString; policy::AIMORAFormats.ProjectResolutionPolicy = AIMORAFormats.ProjectResolutionPolicy())
+    return first(_open_project_for_editing(path, policy))
+end
+
+function _open_project_for_editing(path, policy)
     resolved = AIMORAFormats.resolve_project_documents(path; policy)
     AIMORAFormats.format_succeeded(resolved) ||
-        return ProjectLoadResult(nothing, collect(resolved.diagnostics))
+        return ProjectLoadResult(nothing, collect(resolved.diagnostics)), false
     decoded = project_from_format(resolved.value.root)
     AIMORAFormats.format_succeeded(decoded) ||
-        return ProjectLoadResult(nothing, collect(decoded.diagnostics))
+        return ProjectLoadResult(nothing, collect(decoded.diagnostics)), false
     project = decoded.value
     revision = initial_revision(
         project,
@@ -1237,7 +1241,8 @@ function open_project(path::AbstractString; policy::AIMORAFormats.ProjectResolut
         project_resolved_hash(project),
         _revision_provenance_for_open(project),
     )
-    return ProjectLoadResult(revision, collect(decoded.diagnostics))
+    inline_updates = length(resolved.value.documents) == 1 && isnothing(resolved.value.checksum_manifest)
+    return ProjectLoadResult(revision, collect(decoded.diagnostics)), inline_updates
 end
 
 function validate_project(path::AbstractString; policy::AIMORAFormats.ProjectResolutionPolicy = AIMORAFormats.ProjectResolutionPolicy())

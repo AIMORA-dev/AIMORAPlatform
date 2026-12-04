@@ -18,13 +18,16 @@ mutable struct DraftingSession
     limits::ServiceLimits
     saved_revision::String
     history::DraftingHistory
+    inline_updates::Bool
     saved_resolved_hash::AIMORAProject.ContentDigest
     revision_number::UInt64
 end
 
 DraftingSession(revision::AIMORAProject.ProjectRevision, view::AIMORAProject.ProjectId,
-    layer::AIMORAProject.ProjectId, limits::ServiceLimits, saved_revision::String) =
-    DraftingSession(revision, view, layer, limits, saved_revision, DraftingHistory(), revision.resolved_hash, UInt64(1))
+    layer::AIMORAProject.ProjectId, limits::ServiceLimits, saved_revision::String;
+    inline_updates::Bool = false) =
+    DraftingSession(revision, view, layer, limits, saved_revision, DraftingHistory(),
+        inline_updates, revision.resolved_hash, UInt64(1))
 
 include("drafting_inspection.jl")
 
@@ -33,7 +36,8 @@ drafting_revision(session::DraftingSession) = "sha256:" * session.revision.id.sh
 function register_drafting_session!(
     state::ServiceState, project_id::AbstractString,
     revision::AIMORAProject.ProjectRevision,
-    view_id::AIMORAProject.ProjectId, layer_id::AIMORAProject.ProjectId,
+    view_id::AIMORAProject.ProjectId, layer_id::AIMORAProject.ProjectId;
+    inline_updates::Bool = false,
 )
     haskey(state.semantic_edit_providers, String(project_id)) && throw(ServiceError(
         "INVALID_REQUEST", "The project already has a canonical edit provider.",
@@ -46,7 +50,7 @@ function register_drafting_session!(
             "INVALID_REQUEST", "Drafting view and layer must belong to the same document.",
         ))
     session = DraftingSession(revision, view_id, layer_id, state.configuration.limits,
-        "sha256:" * revision.id.sha256)
+        "sha256:" * revision.id.sha256; inline_updates)
     registered_path = state.projects[String(project_id)].canonical_path
     _drafting_description(session)
     provider = SemanticEditProvider(
@@ -103,8 +107,8 @@ function _drafting_projection_symbol_id(asset, node)
 end
 
 function _drafting_projection_terminal_offsets(project, projection)
-    offsets = Dict{AIMORAProject.ProjectId,AIMORAProject.DrawingCoordinate}()
-    isempty(projection.terminal_bindings) && return offsets
+    isempty(projection.terminal_bindings) &&
+        return Dict{AIMORAProject.ProjectId,AIMORAProject.DrawingCoordinate}()
     owner = only(record.semantic_owner for record in project.graphs.view_projections
         if record.identity.id == projection.semantic_projection)
     asset = findfirst(record -> record.identity.id == owner, project.asset_library.assets)
@@ -113,10 +117,16 @@ function _drafting_projection_terminal_offsets(project, projection)
         isnothing(asset) ? nothing : project.asset_library.assets[asset],
         isnothing(node) ? nothing : project.graphs.nodes[node])
     symbol = isnothing(symbol_id) ? nothing : get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
-    rotation = AIMORAProject.exact_rational(projection.rotation_degrees)
-    scale = AIMORAProject.exact_rational(projection.scale)
     isnothing(symbol) && throw(ServiceError("SEMANTIC_EDIT_REJECTED",
         "This projection has no registered symbol for its declared terminals."))
+    return _drafting_symbol_terminal_offsets(projection, symbol)
+end
+
+function _drafting_symbol_terminal_offsets(projection, symbol)
+    offsets = Dict{AIMORAProject.ProjectId,AIMORAProject.DrawingCoordinate}()
+    isempty(projection.terminal_bindings) && return offsets
+    rotation = AIMORAProject.exact_rational(projection.rotation_degrees)
+    scale = AIMORAProject.exact_rational(projection.scale)
     isone(rotation.denominator) || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
         "A projection with declared terminals requires a registered quarter-turn rotation."))
     for binding in projection.terminal_bindings
@@ -134,6 +144,14 @@ function _drafting_projection_terminal_offsets(project, projection)
             anchor.position.y.value)
     end
     return offsets
+end
+
+function _drafting_terminal_anchor(projection, offset)
+    origin_x = AIMORAProject.exact_rational(projection.position.x)
+    origin_y = AIMORAProject.exact_rational(projection.position.y)
+    x = origin_x + AIMORAProject.exact_rational(offset.x)
+    y = origin_y + AIMORAProject.exact_rational(offset.y)
+    return AIMORAProject.DrawingCoordinate(x.numerator // x.denominator, y.numerator // y.denominator)
 end
 
 function _drawing_symbol_number(value::AbstractString)
@@ -218,6 +236,9 @@ function _drafting_scene(project, view_id, limits)
     graph_projections = Dict(item.identity.id => item for item in project.graphs.view_projections)
     semantic_assets = Dict(item.identity.id => item for item in project.asset_library.assets)
     semantic_nodes = Dict(item.identity.id => item for item in project.graphs.nodes)
+    physical_ports = Set(port.identity.id for port in project.graphs.ports
+        if port.domain.family == AIMORAProject.PhysicalGraph)
+    port_count = 0
     point_count = 0
     item_ids = Set{String}()
     function display_point(point)
@@ -613,11 +634,24 @@ function _drafting_scene(project, view_id, limits)
         scene_id != "0" && !(scene_id in item_ids) || throw(ServiceError(
             "INTERNAL_ERROR", "Semantic symbol display identity collision."))
         push!(item_ids, scene_id)
-        push!(symbol_instances, Dict{String,Any}(
+        instance = Dict{String,Any}(
             "item_id" => scene_id, "owner_id" => owner_id.value,
             "projection_id" => presentation_id, "geometry_id" => string(geometry_key),
             "transform" => _drawing_symbol_projection_matrix(
-                projection, AIMORASymbols.select_variant(symbol; state, level_of_detail))))
+                projection, AIMORASymbols.select_variant(symbol; state, level_of_detail)))
+        rotation = AIMORAProject.exact_rational(projection.rotation_degrees)
+        if any(binding -> binding.terminal in physical_ports, projection.terminal_bindings) &&
+            isone(rotation.denominator) && mod(rotation.numerator, 360) in symbol.rotations
+            offsets = _drafting_symbol_terminal_offsets(projection, symbol)
+            ports = [Dict("id" => binding.terminal.value,
+                    "point" => display_point(_drafting_terminal_anchor(projection, offsets[binding.terminal])))
+                for binding in projection.terminal_bindings if binding.terminal in physical_ports]
+            port_count += length(ports)
+            port_count <= min(limits.max_semantic_points, 100_000) || throw(ServiceError(
+                "RESOURCE_TOO_LARGE", "The electrical terminal display budget was exceeded."))
+            instance["electrical_ports"] = ports
+        end
+        push!(symbol_instances, instance)
     end
     length(items) + length(unsupported) <= limits.max_semantic_ids ||
         throw(ServiceError("RESOURCE_TOO_LARGE", "The drawing display item budget was exceeded."))
@@ -731,7 +765,7 @@ function _open_drafting_session!(state::ServiceState, record::ProjectRecord, par
         max_authoritative_bytes = state.configuration.limits.max_project_bytes,
         max_hashed_resource_bytes = state.configuration.limits.max_project_bytes,
     )
-    loaded = AIMORAProject.open_project(record.canonical_path; policy)
+    loaded, inline_updates = AIMORAProject._open_project_for_editing(record.canonical_path, policy)
     isnothing(loaded.value) && throw(ServiceError(
         "INVALID_PROJECT", "The file is not a valid canonical AIMORA project.",
     ))
@@ -750,7 +784,8 @@ function _open_drafting_session!(state::ServiceState, record::ProjectRecord, par
         "DRAWING_LAYER_REQUIRED", "Choose an existing layer; the document has no matching visible default layer.",
     ))
     sort!(layers; by = layer -> layer.identity.id.value)
-    register_drafting_session!(state, record.id, loaded.value, view.identity.id, first(layers).identity.id)
+    register_drafting_session!(state, record.id, loaded.value, view.identity.id, first(layers).identity.id;
+        inline_updates = inline_updates && endswith(lowercase(record.canonical_path), ".aimora.yaml"))
     return merge(_project_descriptor(record), state.semantic_edit_providers[record.id].describe())
 end
 
@@ -850,6 +885,49 @@ function _drafting_layout_plan(session::DraftingSession, action, mode, selection
     return AIMORAProject.plan_layout_drawing_edit(project, action, result.project.drawings)
 end
 
+function _drafting_direct_conductor_plan(session::DraftingSession, action, selection, points)
+    session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "This project needs coherent multi-section publication for electrical connections."))
+    length(selection) == 2 && length(points) >= 2 || throw(ServiceError("INVALID_REQUEST",
+        "Choose two distinct registered terminals and complete the conductor."))
+    project = session.revision.project
+    visible_layers = Set(layer.identity.id for layer in project.drawings.layers if layer.visible)
+    session.layer in visible_layers || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "Choose a visible layer before creating a conductor."))
+    physical_ports = Set(port.identity.id for port in project.graphs.ports
+        if port.domain.family == AIMORAProject.PhysicalGraph)
+    matches = [Tuple{AIMORAProject.ProjectId,AIMORAProject.DrawingCoordinate}[] for _ in 1:2]
+    endpoint_pixels = (first(points), last(points))
+    display(point) = (parse(Float64, string(point.x)), parse(Float64, string(point.y)))
+    for projection in project.drawings.projections
+        projection.view == session.view && projection.layer in visible_layers || continue
+        any(binding -> binding.terminal in physical_ports, projection.terminal_bindings) || continue
+        offsets = try
+            _drafting_projection_terminal_offsets(project, projection)
+        catch error
+            error isa ServiceError && error.code == "SEMANTIC_EDIT_REJECTED" || rethrow()
+            continue
+        end
+        for binding in projection.terminal_bindings
+            binding.terminal in physical_ports || continue
+            anchor = _drafting_terminal_anchor(projection, offsets[binding.terminal])
+            for endpoint in eachindex(endpoint_pixels)
+                display(anchor) == display(endpoint_pixels[endpoint]) || continue
+                push!(matches[endpoint], (binding.terminal, anchor))
+            end
+        end
+    end
+    for (index, candidates) in enumerate(matches)
+        unique!(candidates)
+        length(candidates) == 1 && first(only(candidates)) == selection[index] ||
+            throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+                "A conductor endpoint must identify one visible registered terminal."))
+        points[index == 1 ? firstindex(points) : lastindex(points)] = last(only(candidates))
+    end
+    view = AIMORAProject.drawing_record(project.drawings, session.view)
+    return AIMORAProject._plan_direct_conductor(project, action, view, session.layer, selection, points)
+end
+
 function _drafting_plan(session::DraftingSession, request)
     project = session.revision.project
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
@@ -867,6 +945,7 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
+    operation == "conductor.connect" && return _drafting_direct_conductor_plan(session, action, selection, points)
     layout_mode = get(_DRAFTING_LAYOUT_MODES, operation, nothing)
     if !isnothing(layout_mode)
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Automatic layout does not accept drawing points."))
@@ -1123,6 +1202,7 @@ function _drafting_plan(session::DraftingSession, request)
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
         entry.layout && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
+        entry.conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
     if operation in ("modify.explode_paths", "modify.join_lines")
@@ -1637,7 +1717,8 @@ function _commit_drafting!(session::DraftingSession, request)
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
         history_entry = history_operation ? nothing : DraftingHistoryEntry(plan.commands,
             AIMORAProject.inverse_commands(session.revision.project, plan.commands);
-            layout = haskey(_DRAFTING_LAYOUT_MODES, request["operation"]))
+            layout = haskey(_DRAFTING_LAYOUT_MODES, request["operation"]),
+            conductor = request["operation"] == "conductor.connect")
         transaction = AIMORAProject.begin_project_transaction(session.revision)
         if plan isa AIMORAProject.SemanticSldEditPlan
             AIMORAProject.apply_semantic_sld_edit!(transaction, plan)
@@ -1658,7 +1739,8 @@ function _commit_drafting!(session::DraftingSession, request)
             "modified" => revision.resolved_hash != session.saved_resolved_hash,
             "changed_owner_ids" => [id.value for id in plan.changed_owners],
             "affected_view_ids" => [session.view.value],
-            "invalidations" => ["views"], "issues" => Any[],
+            "invalidations" => plan isa AIMORAProject.SemanticSldEditPlan && plan.physical_topology_changed ?
+                ["views", "study_results", "workflow_results"] : ["views"], "issues" => Any[],
             "drawing_scene" => _drafting_scene(revision.project, session.view, session.limits),
             "drawing_layers" => _drafting_layer_descriptions(revision.project, session.view, session.limits),
             "drawing_blocks" => _drafting_block_descriptions(revision.project, session.view, session.limits),

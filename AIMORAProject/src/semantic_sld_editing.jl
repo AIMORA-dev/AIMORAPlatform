@@ -145,7 +145,8 @@ function plan_typed_conductor(
     action::ProjectId,
     node::GraphNode,
     connections::AbstractVector{PhysicalConnection},
-    routes::AbstractVector{DrawingRoute},
+    routes::AbstractVector{DrawingRoute};
+    junction_projection::Union{Nothing,Tuple{ViewProjection,DrawingProjection}} = nothing,
 )
     length(connections) >= 2 || _semantic_fail(
         :insufficient_conductor_connections,
@@ -185,6 +186,16 @@ function plan_typed_conductor(
             "junction identity already resolves to a different physical node",
         )
     end
+    if !isnothing(junction_projection)
+        semantic_projection, drawing_projection = junction_projection
+        semantic_projection.semantic_owner == node.identity.id &&
+            drawing_projection.semantic_projection == semantic_projection.identity.id ||
+            _semantic_fail(:conductor_projection_mismatch, "junction projections must identify the conductor node")
+        push!(commands, _semantic_sld_command(action, length(commands) + 1,
+            "junction_projection", AddGraphElementPatch(semantic_projection)))
+        push!(commands, _semantic_sld_command(action, length(commands) + 1,
+            "junction_drawing", AddDrawingRecordPatch(drawing_projection)))
+    end
     for connection in connections
         push!(commands, _semantic_sld_command(
             action,
@@ -203,6 +214,80 @@ function plan_typed_conductor(
     end
     return _semantic_sld_plan(project, commands; physical_topology_changed = true)
 end
+
+"""Plan an ordinary direct conductor from two explicit compatible physical ports."""
+function _plan_direct_conductor(project::CanonicalProject, action::ProjectId, view::DrawingView,
+    layer::ProjectId, port_ids::AbstractVector{ProjectId}, points::AbstractVector{DrawingCoordinate})
+    length(port_ids) == 2 && length(unique(port_ids)) == 2 ||
+        _semantic_fail(:invalid_direct_conductor_ports, "Choose two distinct registered terminals.")
+    length(points) >= 2 && all(left != right for (left, right) in zip(points, Iterators.drop(points, 1))) ||
+        _semantic_fail(:invalid_direct_conductor_geometry, "Choose distinct consecutive conductor points.")
+    from, to = [_find_port(project.graphs, id) for id in port_ids]
+    from.domain in (electrical_ac_domain(), electrical_dc_domain()) &&
+        from.domain == to.domain && from.carriers == to.carriers ||
+        _semantic_fail(:incompatible_direct_conductor_ports,
+            "A direct conductor requires terminals with the same electrical domain and carrier identities.")
+    any(connection -> connection.port in port_ids, project.graphs.physical_connections) &&
+        _semantic_fail(:connected_direct_conductor_port,
+            "Choose unconnected terminals. Joining an existing node requires a separate operation.")
+    isnothing(view.semantic_view) && _semantic_fail(:missing_direct_conductor_view,
+        "This drawing view has no registered semantic view for electrical topology.")
+    domain, carriers = from.domain, collect(from.carriers)
+    provenance = view.provenance
+    node_id = ProjectId(action.value * ".node")
+    nominal_level = isnothing(from.nominal_level) ? to.nominal_level : from.nominal_level
+    node = GraphNode(ObjectIdentity(node_id), domain, carriers, provenance; nominal_level)
+    if length(points) == 2
+        from_x, to_x = exact_rational(first(points).x), exact_rational(last(points).x)
+        from_y, to_y = exact_rational(first(points).y), exact_rational(last(points).y)
+        x, y = from_x + to_x, from_y + to_y
+        midpoint = DrawingCoordinate(x.numerator // (2 * x.denominator),
+            y.numerator // (2 * y.denominator))
+        route_points = ([first(points), midpoint], [last(points), midpoint])
+    else
+        route_points = (collect(points[1:2]), reverse(collect(points[2:end])))
+    end
+    junction = last(first(route_points))
+    semantic_projection = ViewProjection(ObjectIdentity(ProjectId(action.value * ".junction_projection")),
+        view.semantic_view, node_id, provenance)
+    drawing_projection = DrawingProjection(ObjectIdentity(ProjectId(action.value * ".junction_drawing")),
+        view.identity.id, semantic_projection.identity.id, layer, junction,
+        parse_exact_decimal("0"), parse_exact_decimal("1"), provenance)
+    connections = [PhysicalConnection(ObjectIdentity(ProjectId(action.value * ".connection" * string(index))),
+        port, node_id, [CarrierMapping(carrier, carrier) for carrier in carriers], provenance)
+        for (index, port) in enumerate(port_ids)]
+    routes = [DrawingRoute(ObjectIdentity(ProjectId(action.value * ".route" * string(index))),
+        view.identity.id, layer, route_points[index], provenance;
+        semantic_connection = connection.identity.id) for (index, connection) in enumerate(connections)]
+    return plan_typed_conductor(project, action, node, connections, routes;
+        junction_projection = (semantic_projection, drawing_projection))
+end
+
+function _plan_direct_conductor_replay(project::CanonicalProject, action::ProjectId, commands)
+    replay = ProjectCommand[]
+    for command in commands
+        patch = command.patch
+        allowed = if patch isa AddGraphElementPatch
+            patch.element isa Union{GraphNode,ViewProjection}
+        elseif patch isa RemoveGraphElementPatch
+            patch.kind in (GraphNodeElement, GraphViewProjectionElement)
+        elseif patch isa ConnectGraphPatch
+            patch.connection isa PhysicalConnection
+        elseif patch isa DisconnectGraphPatch
+            patch.kind == PhysicalConnectionElement
+        elseif patch isa AddDrawingRecordPatch
+            patch.record isa Union{DrawingRoute,DrawingProjection}
+        elseif patch isa RemoveDrawingRecordPatch
+            drawing_record(project.drawings, patch.owner) isa Union{DrawingRoute,DrawingProjection}
+        else
+            false
+        end
+        allowed || _semantic_fail(:invalid_conductor_history, "History may only replay the retained conductor edit.")
+        push!(replay, _semantic_sld_command(action, length(replay) + 1, "conductor_history", patch))
+    end
+    return _semantic_sld_plan(project, replay; physical_topology_changed = true)
+end
+
 
 function _plan_drawing_replacement(
     project::CanonicalProject,
