@@ -19,11 +19,14 @@ mutable struct DraftingSession
     saved_revision::String
     history::DraftingHistory
     saved_resolved_hash::AIMORAProject.ContentDigest
+    revision_number::UInt64
 end
 
 DraftingSession(revision::AIMORAProject.ProjectRevision, view::AIMORAProject.ProjectId,
     layer::AIMORAProject.ProjectId, limits::ServiceLimits, saved_revision::String) =
-    DraftingSession(revision, view, layer, limits, saved_revision, DraftingHistory(), revision.resolved_hash)
+    DraftingSession(revision, view, layer, limits, saved_revision, DraftingHistory(), revision.resolved_hash, UInt64(1))
+
+include("drafting_inspection.jl")
 
 drafting_revision(session::DraftingSession) = "sha256:" * session.revision.id.sha256
 
@@ -53,6 +56,9 @@ function register_drafting_session!(
         save = parameters -> _save_drafting_session!(state, String(project_id), session, registered_path, parameters),
     )
     register_semantic_edit_provider!(state, project_id, provider)
+    if !haskey(state.inspection_providers, String(project_id))
+        register_inspection_provider!(state, project_id, _drafting_inspection_provider(session))
+    end
     return session
 end
 
@@ -1674,6 +1680,7 @@ function _commit_drafting!(session::DraftingSession, request)
             _remember_drafting_edit!(session.history, history_entry)
         end
         session.revision = revision
+        session.revision_number += 1
         return result
     catch error
         error isa AIMORAProject.SemanticValidationError || rethrow()
