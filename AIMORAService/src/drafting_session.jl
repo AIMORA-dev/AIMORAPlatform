@@ -73,6 +73,22 @@ const _DRAFTING_EQUIPMENT_SYMBOLS = Dict(
     for entry in AIMORACatalogs.equipment_terminal_inventory()
 )
 
+function _drafting_projection_symbol_id(asset, node)
+    if !isnothing(node) &&
+            node.domain in (AIMORAProject.electrical_ac_domain(), AIMORAProject.electrical_dc_domain())
+        return AIMORASymbols.ELECTRICAL_GRAPH_NODE_SYMBOL
+    end
+    isnothing(asset) && return nothing
+    binding = asset.catalog
+    isnothing(binding) && return nothing
+    target = binding.catalog.target
+    target isa AIMORAProject.GlobalReferenceTarget || return nothing
+    binding.version == v"1.0.0" &&
+        binding.content_hash.sha256 == _DRAFTING_EQUIPMENT_CATALOG_HASH &&
+        endswith(target.id.uri, "@" * string(binding.version)) || return nothing
+    return get(_DRAFTING_EQUIPMENT_SYMBOLS, target.id.uri, nothing)
+end
+
 function _drawing_symbol_number(value::AbstractString)
     parts = split(value, '/'; limit = 2)
     numerator = parse(BigInt, parts[1])
@@ -154,6 +170,7 @@ function _drafting_scene(project, view_id, limits)
     geometry_signatures = Dict{UInt64,String}()
     graph_projections = Dict(item.identity.id => item for item in project.graphs.view_projections)
     semantic_assets = Dict(item.identity.id => item for item in project.asset_library.assets)
+    semantic_nodes = Dict(item.identity.id => item for item in project.graphs.nodes)
     point_count = 0
     item_ids = Set{String}()
     function display_point(point)
@@ -520,29 +537,12 @@ function _drafting_scene(project, view_id, limits)
             push!(unsupported, projection.identity.id.value)
             continue
         end
-        asset = get(semantic_assets, semantic_projection.semantic_owner, nothing)
-        if isnothing(asset) || isnothing(asset.catalog)
-            push!(unsupported, projection.identity.id.value)
-            continue
-        end
-        target = asset.catalog.catalog.target
-        if !(target isa AIMORAProject.GlobalReferenceTarget)
-            push!(unsupported, projection.identity.id.value)
-            continue
-        end
-        if asset.catalog.version != v"1.0.0" ||
-            asset.catalog.content_hash.sha256 != _DRAFTING_EQUIPMENT_CATALOG_HASH ||
-            !endswith(target.id.uri, "@" * string(asset.catalog.version))
-            push!(unsupported, projection.identity.id.value)
-            continue
-        end
-        symbol_id = get(_DRAFTING_EQUIPMENT_SYMBOLS, target.id.uri, nothing)
-        if isnothing(symbol_id)
-            push!(unsupported, projection.identity.id.value)
-            continue
-        end
-        symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
-        if isnothing(symbol)
+        owner_id = semantic_projection.semantic_owner
+        symbol_id = _drafting_projection_symbol_id(
+            get(semantic_assets, owner_id, nothing), get(semantic_nodes, owner_id, nothing))
+        symbol = isnothing(symbol_id) ? nothing : get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
+        if isnothing(symbol) || any(binding -> binding.symbol != symbol.id ||
+                !any(port -> port.id == binding.visual_port, symbol.ports), projection.terminal_bindings)
             push!(unsupported, projection.identity.id.value)
             continue
         end
@@ -567,7 +567,7 @@ function _drafting_scene(project, view_id, limits)
             "INTERNAL_ERROR", "Semantic symbol display identity collision."))
         push!(item_ids, scene_id)
         push!(symbol_instances, Dict{String,Any}(
-            "item_id" => scene_id, "owner_id" => asset.identity.id.value,
+            "item_id" => scene_id, "owner_id" => owner_id.value,
             "projection_id" => presentation_id, "geometry_id" => string(geometry_key),
             "transform" => _drawing_symbol_projection_matrix(
                 projection, AIMORASymbols.select_variant(symbol; state, level_of_detail))))

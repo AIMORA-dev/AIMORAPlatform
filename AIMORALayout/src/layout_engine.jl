@@ -329,6 +329,17 @@ end
 
 function _placement_records(project::CanonicalProject, request::LayoutRequest)
     _, _, semantic_projections = _view_projection_data(project, request)
+    requested_bindings = Dict{ProjectId,Vector{DrawingTerminalBinding}}()
+    if !isempty(request.terminal_bindings)
+        ports = Dict(port.identity.id => port for port in project.graphs.ports)
+        for binding in request.terminal_bindings
+            port = get(ports, binding.terminal, nothing)
+            !isnothing(port) && port.domain.family == PhysicalGraph &&
+                haskey(semantic_projections, port.owner) || throw(ArgumentError(
+                    "Terminal $(binding.terminal.value) has no physical owner in this drawing view."))
+            push!(get!(requested_bindings, port.owner, DrawingTerminalBinding[]), binding)
+        end
+    end
     owner_ids = sort!(
         ProjectId[owner for owner in keys(semantic_projections)];
         by = id -> id.value,
@@ -395,6 +406,19 @@ function _placement_records(project::CanonicalProject, request::LayoutRequest)
             position = _coordinate(candidate...)
             moved = isnothing(record) || record.position != position
         end
+        declared = get(requested_bindings, owner, nothing)
+        bindings = isnothing(record) ? DrawingTerminalBinding[] : collect(record.terminal_bindings)
+        if !isnothing(declared)
+            for binding in declared
+                prior = findfirst(item -> item.terminal == binding.terminal, bindings)
+                if isnothing(prior)
+                    push!(bindings, binding)
+                elseif bindings[prior] != binding
+                    throw(ArgumentError(
+                        "Conflicting visual ports declared for terminal $(binding.terminal.value)."))
+                end
+            end
+        end
         if isnothing(record)
             identity = ObjectIdentity(
                 _generated_id(request, "projection", semantic_projection.identity.id),
@@ -407,9 +431,10 @@ function _placement_records(project::CanonicalProject, request::LayoutRequest)
                 position,
                 ExactDecimal(0, 0),
                 ExactDecimal(1, 0),
-                request.provenance,
+                request.provenance;
+                terminal_bindings = bindings,
             )
-        elseif moved
+        elseif moved || length(bindings) != length(record.terminal_bindings)
             record = DrawingProjection(
                 record.identity,
                 record.view,
@@ -418,7 +443,8 @@ function _placement_records(project::CanonicalProject, request::LayoutRequest)
                 position,
                 record.rotation_degrees,
                 record.scale,
-                record.provenance,
+                record.provenance;
+                terminal_bindings = bindings,
             )
         end
         records[record.identity.id] = record
@@ -526,7 +552,9 @@ function _route_records(
     request::LayoutRequest,
     placements::Vector{LayoutPlacement},
     edges::Vector{_LayoutEdge},
-    scope::Set{ProjectId},
+    scope::Set{ProjectId};
+    projection_records = nothing,
+    symbols = nothing,
 )
     positions = Dict(item.semantic_owner => item.position for item in placements)
     ports = Dict(port.identity.id => port for port in project.graphs.ports)
@@ -534,6 +562,29 @@ function _route_records(
     anchors = Dict(request.terminal_anchors)
     all(id -> haskey(ports, id), keys(anchors)) ||
         throw(ArgumentError("layout terminal anchor references an unknown canonical port"))
+    declared = Set{ProjectId}()
+    for placement in placements
+        isnothing(projection_records) && break
+        projection = projection_records[placement.drawing_projection]
+        for binding in projection.terminal_bindings
+            isnothing(symbols) && (symbols = Dict(resolve_schematic_symbols(project).symbols))
+            symbol = get(symbols, placement.semantic_owner, nothing)
+            isnothing(symbol) && throw(ArgumentError(
+                "Terminal $(binding.terminal.value) has no registered symbol for its declared visual port."))
+            symbol.id == binding.symbol || throw(ArgumentError(
+                "Terminal $(binding.terminal.value) declares symbol $(binding.symbol), but $(symbol.id) is registered for its owner."))
+            rotation = _layout_decimal_ratio(projection.rotation_degrees)
+            isinteger(rotation) || throw(ArgumentError(
+                "Terminal $(binding.terminal.value) requires a registered quarter-turn projection."))
+            terminal, offset = registered_terminal_anchor(binding.terminal, symbol,
+                binding.visual_port; rotation_degrees = Int(mod(rotation, 360)),
+                scale = projection.scale)
+            get(anchors, terminal, offset) == offset || throw(ArgumentError(
+                "Terminal $(terminal.value) has conflicting declared and numeric visual anchors."))
+            anchors[terminal] = offset
+            push!(declared, terminal)
+        end
+    end
     existing = _unique_dictionary(
         filter(
             route -> route.view == request.view && !isnothing(route.semantic_connection),
@@ -557,14 +608,16 @@ function _route_records(
                 (DrawingPositionLock, DrawingGeometryLock),
             )
         )
+        connection = connections[edge.connection]
+        offset = get(anchors, connection.port, nothing)
+        source = isnothing(offset) ? positions[edge.source] :
+            translate_drawing_coordinate(positions[edge.source], offset)
         if immutable
             points = record.points
+            connection.port in declared && first(points) != source && throw(ArgumentError(
+                "Pinned route $(record.identity.id.value) conflicts with terminal $(connection.port.value)."))
         else
             channel = mod(index - 1, 7) - 3
-            connection = connections[edge.connection]
-            offset = get(anchors, connection.port, nothing)
-            source = isnothing(offset) ? positions[edge.source] :
-                translate_drawing_coordinate(positions[edge.source], offset)
             points = _orthogonal_points(
                 positions[edge.source],
                 positions[edge.target],
@@ -990,11 +1043,11 @@ function _materialize_pages(
     )
 end
 
-function _layout_workspace(project::CanonicalProject, request::LayoutRequest)
+function _layout_workspace(project::CanonicalProject, request::LayoutRequest, symbols)
     drawing_view, _, _ = _view_projection_data(project, request)
     placements, projection_records, edges, scope = _placement_records(project, request)
     placements, pages = _layout_pages(placements, request.options)
-    routes, route_records = _route_records(project, request, placements, edges, scope)
+    routes, route_records = _route_records(project, request, placements, edges, scope; projection_records, symbols)
     labels, label_records = _label_records(project, request, placements, scope)
     boundaries, entity_records, bay_label_plans, bay_label_records =
         _boundary_records(project, request, placements)
@@ -1032,7 +1085,7 @@ end
 
 """Return the deterministic layout plan without changing the supplied project."""
 function plan_layout(project::CanonicalProject, request::LayoutRequest)
-    plan, _ = _layout_workspace(project, request)
+    plan, _ = _layout_workspace(project, request, nothing)
     return plan
 end
 
@@ -1059,9 +1112,12 @@ Apply deterministic presentation layout and prove that the engineering hash is u
 Topology is read exclusively from semantic view projections, ports, and physical
 connections. Geometry is never used to infer an engineering connection.
 """
-function layout_project(project::CanonicalProject, request::LayoutRequest)
+layout_project(project::CanonicalProject, request::LayoutRequest) =
+    _layout_project(project, request, nothing)
+
+function _layout_project(project::CanonicalProject, request::LayoutRequest, symbols)
     before = project_physics_hash(project)
-    plan, drawings = _layout_workspace(project, request)
+    plan, drawings = _layout_workspace(project, request, symbols)
     updated = _with_drawings(project, drawings)
     after = project_physics_hash(updated)
     before == after || error("automatic layout changed the canonical physics hash")

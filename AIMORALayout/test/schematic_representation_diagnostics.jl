@@ -33,10 +33,10 @@ end
     @test diagnostic.model_type == string("canonical schema ", record.schema)
     @test !occursin("unknown", diagnostic.model_type)
     @test occursin("unresolved", diagnostic.message)
-    node = only(filter(item -> item.owner == ProjectId("node.demo"), diagnostics))
-    @test node.code == :unregistered_graph_node_representation
-    @test node.model_type == "GraphNode"
-    @test getproperty.(diagnostics, :owner) == schematic_component_inventory(project)
+    node, symbol = only(resolve_schematic_symbols(project).symbols)
+    @test node == ProjectId("node.demo")
+    @test symbol.id == "power.terminal"
+    @test getproperty.(diagnostics, :owner) == [record.identity.id]
     @test project_physics_hash(project) == physics_before
     @test collect(project.graphs.ports) == ports_before
     @test collect(project.graphs.physical_connections) == connections_before

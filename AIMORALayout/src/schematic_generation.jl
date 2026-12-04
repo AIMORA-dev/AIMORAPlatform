@@ -71,12 +71,24 @@ end
 Catalogue presence alone does not prove registered-symbol selection or terminal mapping.
 These diagnostics describe the current generation boundary, not numerical availability.
 """
-function schematic_representation_diagnostics(project::CanonicalProject; resolved = resolve_schematic_symbols(project))
+function schematic_representation_diagnostics(project::CanonicalProject;
+    resolved = resolve_schematic_symbols(project), view = nothing,
+    terminal_bindings = DrawingTerminalBinding[])
     assets = Dict(asset.identity.id => asset for asset in project.asset_library.assets)
     nodes = Dict(node.identity.id => node for node in project.graphs.nodes)
     diagnostics = SchematicRepresentationDiagnostic[]
     selected = Set(first.(resolved.symbols))
     failures = Dict(diagnostic.owner => diagnostic for diagnostic in resolved.diagnostics)
+    declared = Set(binding.terminal for binding in terminal_bindings)
+    if !isnothing(view)
+        for projection in project.drawings.projections
+            projection.view == view || continue
+            union!(declared, (binding.terminal for binding in projection.terminal_bindings))
+        end
+    end
+    physical_owners = Set(port.owner for port in project.graphs.ports if port.domain.family == PhysicalGraph)
+    unbound_owners = Set(port.owner for port in project.graphs.ports
+        if port.domain.family == PhysicalGraph && port.identity.id ∉ declared)
     for owner in schematic_component_inventory(project)
         asset = get(assets, owner, nothing)
         if !isnothing(asset)
@@ -84,14 +96,16 @@ function schematic_representation_diagnostics(project::CanonicalProject; resolve
                 push!(diagnostics, failures[owner])
                 continue
             end
+            owner in selected && owner in physical_owners && owner ∉ unbound_owners && continue
             model_type = string(asset.asset_type.namespace, ":", asset.asset_type.name,
                 "@", asset.asset_type.version)
             code = isnothing(asset.catalog) ? :missing_catalogue_symbol_binding :
                 owner in selected ? :unverified_terminal_mapping : :unverified_registered_symbol_selection
             message = isnothing(asset.catalog) ?
                 "No catalogue symbol binding is declared for this canonical asset." :
-                "Registered symbol selection is resolved; canonical-to-visual terminal mapping remains unqualified."
+                "Registered symbol selection is resolved; one or more canonical terminals have no explicit visual port."
         elseif haskey(nodes, owner)
+            owner in selected && continue
             model_type = "GraphNode"
             code = :unregistered_graph_node_representation
             message = "Graph-node identity is preserved; a registered visual representation and terminal mapping are not established."
@@ -163,13 +177,14 @@ function generate_schematic(project::CanonicalProject, request::LayoutRequest)
     validate_project(project)
     resolved = resolve_schematic_symbols(project)
     effective_request = _registered_symbol_layout_request(request, resolved.symbols; project)
-    for diagnostic in schematic_representation_diagnostics(project; resolved)
+    for diagnostic in schematic_representation_diagnostics(project; resolved, view = request.view,
+        terminal_bindings = request.terminal_bindings)
         @warn "Schematic electrical representation is unresolved" canonical_id = diagnostic.owner.value model_type = diagnostic.model_type code = diagnostic.code reason = diagnostic.message
     end
     inventoried = _schematic_inventory_project(project, request)
     project_physics_hash(inventoried) == project_physics_hash(project) ||
         throw(ArgumentError("Schematic inventory must not change the canonical physical model."))
-    result = layout_project(inventoried, effective_request)
+    result = _layout_project(inventoried, effective_request, Dict(resolved.symbols))
     validate_schematic_route_coverage(inventoried, result.plan)
     validate_project(result.project)
     return result

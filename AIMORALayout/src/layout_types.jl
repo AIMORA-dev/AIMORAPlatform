@@ -140,6 +140,7 @@ struct LayoutRequest
     manual_records::Vector{ProjectId}
     node_metrics::Vector{LayoutNodeMetric}
     terminal_anchors::Vector{Pair{ProjectId,DrawingCoordinate}}
+    terminal_bindings::Vector{DrawingTerminalBinding}
     labels::Vector{LayoutLabelSpec}
     repeated_bays::Vector{RepeatedBaySpec}
     rank_hints::Vector{Pair{ProjectId,Int}}
@@ -158,6 +159,7 @@ function LayoutRequest(
     manual_records::AbstractVector{ProjectId} = ProjectId[],
     node_metrics::AbstractVector{LayoutNodeMetric} = LayoutNodeMetric[],
     terminal_anchors::AbstractVector{Pair{ProjectId,DrawingCoordinate}} = Pair{ProjectId,DrawingCoordinate}[],
+    terminal_bindings::AbstractVector{DrawingTerminalBinding} = DrawingTerminalBinding[],
     labels::AbstractVector{LayoutLabelSpec} = LayoutLabelSpec[],
     repeated_bays::AbstractVector{RepeatedBaySpec} = RepeatedBaySpec[],
     rank_hints::AbstractVector{<:Pair{ProjectId,<:Integer}} = Pair{ProjectId,Int}[],
@@ -171,6 +173,9 @@ function LayoutRequest(
     normalized_anchors = sort!(collect(terminal_anchors); by = anchor -> first(anchor).value)
     length(unique(first.(normalized_anchors))) == length(normalized_anchors) ||
         throw(ArgumentError("layout terminal anchors contain duplicate canonical port identities"))
+    bindings = sort!(collect(terminal_bindings); by = binding -> binding.terminal.value)
+    length(unique(binding.terminal for binding in bindings)) == length(bindings) ||
+        throw(ArgumentError("layout request repeats a canonical terminal binding"))
     normalized_labels = sort!(collect(labels); by = label -> label.semantic_owner.value)
     normalized_bays = sort!(collect(repeated_bays); by = bay -> bay.identity.value)
     normalized_hints = Pair{ProjectId,Int}[
@@ -187,6 +192,7 @@ function LayoutRequest(
         normalized_manual,
         normalized_metrics,
         normalized_anchors,
+        bindings,
         normalized_labels,
         normalized_bays,
         normalized_hints,
@@ -260,3 +266,10 @@ LayoutRequest(mode, view, layer, focus, manual_records, node_metrics, labels,
     LayoutRequest(mode, view, layer, focus, manual_records, node_metrics,
         Pair{ProjectId,DrawingCoordinate}[], labels, repeated_bays, rank_hints,
         origin_x, origin_y, options, provenance)
+
+# Preserve the positional form that accepts exact numeric anchors.
+LayoutRequest(mode, view, layer, focus, manual_records, node_metrics, anchors, labels,
+    repeated_bays, rank_hints, origin_x, origin_y, options, provenance) =
+    LayoutRequest(mode, view, layer, focus, manual_records, node_metrics, anchors,
+        DrawingTerminalBinding[], labels, repeated_bays, rank_hints, origin_x, origin_y,
+        options, provenance)

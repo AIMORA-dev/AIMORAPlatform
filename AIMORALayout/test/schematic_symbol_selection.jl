@@ -50,5 +50,66 @@ import AIMORACatalogs, SHA
     unsupported = resolve_schematic_symbols(with_binding("aimora://catalog/system/power.busbar@2.0.0", hash, v"2.0.0"))
     @test only(unsupported.diagnostics).code == :unsupported_catalogue_version
     @test only(schematic_representation_diagnostics(with_binding("aimora://catalog/system/absent@1.0.0"))).owner == owner
+
+    @testset "Declared visual terminal survives split publication and regeneration" begin
+        graph_module = Module(gensym(:RegisteredTerminalGraph))
+        graph = Base.include(graph_module, joinpath(pkgdir(AIMORAProject), "examples", "semantic_graphs.jl")).project
+        source = fixture.asset.provenance
+        document_id, view_id, layer_id =
+            ProjectId.(["drawing.document.binding", "drawing.view.binding", "drawing.layer.binding"])
+        workspace = DrawingWorkspace(
+            documents = [DrawingDocument(ObjectIdentity(document_id), "Bindings", [view_id], ProjectId[], source)],
+            views = [DrawingView(ObjectIdentity(view_id), document_id, "Model", DrawingModelSpace, source;
+                semantic_view = owner)],
+            layers = [DrawingLayer(ObjectIdentity(layer_id), document_id, "Equipment", source)])
+        linked = CanonicalProject(graph.metadata, graph.registry, graph.units, collect(graph.records),
+            graph.graphs, project.asset_library, graph.hierarchy, graph.control_system,
+            graph.event_scenarios, graph.orchestration, workspace)
+        terminal = only(linked.graphs.ports).identity.id
+        binding = DrawingTerminalBinding(terminal, "power.busbar", "right")
+        request = LayoutRequest(view_id, layer_id, source; terminal_bindings = [binding])
+        generated = generate_schematic(linked, request).project
+        @test project_physics_hash(generated) == project_physics_hash(linked)
+        route = only(generated.drawings.routes)
+        @test route.semantic_connection == only(linked.graphs.physical_connections).identity.id
+        projection = only(p for p in generated.drawings.projections if !isempty(p.terminal_bindings))
+        @test only(projection.terminal_bindings) == binding
+        @test first(route.points) == translate_drawing_coordinate(projection.position,
+            last(registered_terminal_anchor(terminal, symbol, "right")))
+        mktempdir() do directory
+            destination = joinpath(directory, "bound")
+            @test !isnothing(save_project_directory(destination, generated).value)
+            reopened = open_project(destination).value.project
+            @test drawing_record(reopened.drawings, projection.identity.id) == projection
+            revised = LayoutRequest(view_id, layer_id, source; mode = LayoutFull, origin_x = 450)
+            reopened_layout = generate_schematic(reopened, revised).project
+            replacement = drawing_record(reopened_layout.drawings, projection.identity.id)
+            @test replacement.position != projection.position
+            @test only(replacement.terminal_bindings) == binding
+            @test first(only(reopened_layout.drawings.routes).points) ==
+                translate_drawing_coordinate(replacement.position,
+                    last(registered_terminal_anchor(terminal, symbol, "right")))
+            @test project_physics_hash(reopened_layout) == project_physics_hash(linked)
+        end
+        conflict = LayoutRequest(view_id, layer_id, source;
+            terminal_bindings = [DrawingTerminalBinding(terminal, "power.busbar", "left")])
+        @test_throws ArgumentError generate_schematic(generated, conflict)
+        unknown = LayoutRequest(view_id, layer_id, source;
+            terminal_bindings = [DrawingTerminalBinding(terminal, "power.busbar", "no-such-port")])
+        @test_throws ArgumentError generate_schematic(linked, unknown)
+        wrong_symbol = LayoutRequest(view_id, layer_id, source;
+            terminal_bindings = [DrawingTerminalBinding(terminal, "power.source", "right")])
+        @test_throws ArgumentError generate_schematic(linked, wrong_symbol)
+        numeric_conflict = LayoutRequest(view_id, layer_id, source;
+            terminal_anchors = [terminal => projection.position])
+        @test_throws ArgumentError generate_schematic(generated, numeric_conflict)
+        node_projection = only(p for p in generated.drawings.projections if isempty(p.terminal_bindings))
+        misplaced = DrawingProjection(node_projection.identity, node_projection.view,
+            node_projection.semantic_projection, node_projection.layer, node_projection.position,
+            node_projection.rotation_degrees, node_projection.scale, node_projection.provenance;
+            terminal_bindings = [binding])
+        @test_throws SemanticValidationError replay_commands(generated,
+            [ProjectCommand(ProjectId("action.misplaced.anchor"), ReplaceDrawingRecordPatch(misplaced))])
+    end
 end
 println("CANONICAL_SCHEMATIC_SYMBOL_SELECTION_VERIFIED")

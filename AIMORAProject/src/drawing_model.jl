@@ -410,6 +410,25 @@ Base.:(==)(left::DrawingEntity, right::DrawingEntity) =
     left.block_definition == right.block_definition &&
     left.provenance == right.provenance
 
+"""An explicit drawing-only association from a canonical terminal to a registered visual port."""
+struct DrawingTerminalBinding
+    terminal::ProjectId
+    symbol::String
+    visual_port::String
+
+    function DrawingTerminalBinding(terminal::ProjectId, symbol::AbstractString,
+        visual_port::AbstractString)
+        all(value -> !isempty(value) && value == strip(value) && !any(iscntrl, value),
+            (symbol, visual_port)) || _semantic_fail(:invalid_drawing_visual_port,
+            "visual binding requires a registered symbol and port name")
+        return new(terminal, String(symbol), String(visual_port))
+    end
+end
+
+Base.:(==)(left::DrawingTerminalBinding, right::DrawingTerminalBinding) =
+    left.terminal == right.terminal && left.symbol == right.symbol &&
+    left.visual_port == right.visual_port
+
 """Geometry for one semantic graph projection inside a model-space drawing view."""
 struct DrawingProjection
     identity::ObjectIdentity
@@ -420,6 +439,7 @@ struct DrawingProjection
     rotation_degrees::ExactDecimal
     scale::ExactDecimal
     provenance::ProvenanceSource
+    terminal_bindings::CanonicalList{DrawingTerminalBinding}
 
     function DrawingProjection(
         identity::ObjectIdentity,
@@ -429,10 +449,18 @@ struct DrawingProjection
         position::DrawingCoordinate,
         rotation_degrees::ExactDecimal,
         scale::ExactDecimal,
-        provenance::ProvenanceSource,
+        provenance::ProvenanceSource;
+        terminal_bindings::AbstractVector{DrawingTerminalBinding} = DrawingTerminalBinding[],
     )
         exact_rational(scale) > ExactRational(0) ||
             _semantic_fail(:invalid_drawing_scale, "drawing projection scale must be positive")
+        bindings = sort!(collect(terminal_bindings); by = binding -> binding.terminal.value)
+        length(unique(binding.terminal for binding in bindings)) == length(bindings) ||
+            _semantic_fail(:duplicate_drawing_terminal_binding,
+                "drawing projection repeats a canonical terminal binding")
+        length(unique(binding.visual_port for binding in bindings)) == length(bindings) ||
+            _semantic_fail(:ambiguous_drawing_visual_port,
+                "drawing projection assigns one visual port to multiple canonical terminals")
         return new(
             identity,
             view,
@@ -442,6 +470,7 @@ struct DrawingProjection
             rotation_degrees,
             scale,
             provenance,
+            CanonicalList{DrawingTerminalBinding}(bindings),
         )
     end
 end
@@ -454,7 +483,8 @@ Base.:(==)(left::DrawingProjection, right::DrawingProjection) =
     left.position == right.position &&
     left.rotation_degrees == right.rotation_degrees &&
     left.scale == right.scale &&
-    left.provenance == right.provenance
+    left.provenance == right.provenance &&
+    left.terminal_bindings == right.terminal_bindings
 
 """One exact connection route; drafting routes have no semantic connection."""
 struct DrawingRoute
@@ -1089,6 +1119,7 @@ function validate_drawing_workspace(project, workspace::DrawingWorkspace)
     styles = _drawing_record_map(workspace.styles)
     blocks = _drawing_record_map(workspace.blocks)
     graph_projections = _drawing_record_map(project.graphs.view_projections)
+    graph_ports = _drawing_record_map(project.graphs.ports)
 
     semantic_ids = Set([
         project.metadata.identity.id;
@@ -1317,6 +1348,13 @@ function validate_drawing_workspace(project, workspace::DrawingWorkspace)
                 :drawing_semantic_view_mismatch,
                 "drawing and semantic projections refer to different views",
             )
+        owner = graph_projections[projection.semantic_projection].semantic_owner
+        for binding in projection.terminal_bindings
+            port = get(graph_ports, binding.terminal, nothing)
+            !isnothing(port) && port.owner == owner && port.domain.family == PhysicalGraph ||
+                _semantic_fail(:invalid_drawing_terminal_owner,
+                    "drawing terminal $(binding.terminal.value) is not a physical port of $(owner.value)")
+        end
     end
 
     semantic_connections = Set([

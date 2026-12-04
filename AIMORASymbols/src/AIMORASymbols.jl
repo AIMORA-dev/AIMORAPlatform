@@ -1,4 +1,7 @@
 module AIMORASymbols
+
+# Registered neutral presentation for an electrical graph node.
+const ELECTRICAL_GRAPH_NODE_SYMBOL = "power.terminal"
 export symbol_projection_bounds, transform_symbol_bounds
 export SymbolTerminalAnchor, symbol_terminal_anchor
 

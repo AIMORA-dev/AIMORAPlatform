@@ -5,11 +5,19 @@ function resolve_schematic_symbols(project::CanonicalProject)
     selected = Pair{ProjectId,AIMORASymbols.SymbolDefinition}[]
     diagnostics = SchematicRepresentationDiagnostic[]
     assets = sort!(collect(project.asset_library.assets); by = asset -> asset.identity.id.value)
-    any(asset -> !isnothing(asset.catalog), assets) || return (; symbols = selected, diagnostics)
+    electrical_nodes = [node for node in project.graphs.nodes
+        if node.domain in (electrical_ac_domain(), electrical_dc_domain())]
+    has_catalogue = any(asset -> !isnothing(asset.catalog), assets)
+    has_catalogue || !isempty(electrical_nodes) || return (; symbols = selected, diagnostics)
+    library = AIMORASymbols.load_library(pkgdir(AIMORASymbols))
+    node_symbol = get(library.symbols, AIMORASymbols.ELECTRICAL_GRAPH_NODE_SYMBOL, nothing)
+    if !isnothing(node_symbol)
+        append!(selected, (node.identity.id => node_symbol for node in electrical_nodes))
+    end
+    has_catalogue || return (; symbols = selected, diagnostics)
     catalogue_path = joinpath(pkgdir(AIMORACatalogs), "equipment", "system.toml")
     catalogue_hash = bytes2hex(SHA.sha256(read(catalogue_path)))
     entries = Dict(entry.catalogue_id => entry for entry in AIMORACatalogs.equipment_terminal_inventory())
-    library = AIMORASymbols.load_library(pkgdir(AIMORASymbols))
     for asset in assets
         binding = asset.catalog
         isnothing(binding) && continue
@@ -78,6 +86,7 @@ function _registered_symbol_layout_request(request::LayoutRequest, symbols; proj
     return LayoutRequest(request.view, request.layer, request.provenance; mode = request.mode,
         focus = request.focus, manual_records = request.manual_records,
         node_metrics = LayoutNodeMetric[metric for metric in values(metrics)], terminal_anchors = request.terminal_anchors,
+        terminal_bindings = request.terminal_bindings,
         labels = request.labels, repeated_bays = request.repeated_bays, rank_hints = request.rank_hints,
         origin_x = request.origin_x, origin_y = request.origin_y, options = request.options)
 end

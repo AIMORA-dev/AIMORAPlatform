@@ -183,7 +183,7 @@ function plan_projection_edit(project::CanonicalProject, action::ProjectId,
     replacement = DrawingProjection(projection.identity, projection.view,
         projection.semantic_projection, projection.layer,
         translate_drawing_coordinate(projection.position, delta), projection.rotation_degrees,
-        projection.scale, projection.provenance)
+        projection.scale, projection.provenance; terminal_bindings = collect(projection.terminal_bindings))
     return plan_projection_edit(project, action, replacement)
 end
 

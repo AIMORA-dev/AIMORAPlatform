@@ -170,19 +170,29 @@ function _open_project!(state::ServiceState, parameters::AbstractDict)
     path = confine_existing_file(state.path_policy, requested_path)
     size_bytes = bounded_file_size(path, state.configuration.limits.max_project_bytes)
     digest = sha256_file(path)
-    project_id = "project-" * digest
-    record = ProjectRecord(project_id, basename(path), path, size_bytes, digest)
-    if !haskey(state.projects, project_id) &&
-       length(state.projects) >= state.configuration.limits.max_pending_requests
-        throw(ServiceError("RESOURCE_TOO_LARGE", "Too many project references are open."))
+    # Split projects can share root bytes while resolving different local sections.
+    project_id = "project-" * bytes2hex(SHA.sha256(_normalized_comparison_path(path)))
+    previous = get(state.projects, project_id, nothing)
+    previous_edit = get(state.semantic_edit_providers, project_id, nothing)
+    if isnothing(previous)
+        length(state.projects) < state.configuration.limits.max_pending_requests ||
+            throw(ServiceError("RESOURCE_TOO_LARGE", "Too many project references are open."))
+    elseif previous.sha256 != digest &&
+            (!isnothing(previous_edit) || haskey(state.inspection_providers, project_id))
+        throw(ServiceError("REVISION_CONFLICT", "The open project file was changed outside Studio."))
     end
-    previously_open = haskey(state.projects, project_id)
+    record = ProjectRecord(project_id, basename(path), path, size_bytes, digest)
     state.projects[project_id] = record
     try
         return mode == "drafting" ? Base.inferencebarrier(_open_drafting_session!)(state, record, parameters) :
             _describe_project(state, Dict("project_id" => project_id))
     catch
-        previously_open || delete!(state.projects, project_id)
+        if isnothing(previous)
+            delete!(state.projects, project_id)
+        else
+            state.projects[project_id] = previous
+        end
+        isnothing(previous_edit) && unregister_semantic_edit_provider!(state, project_id)
         rethrow()
     end
 end

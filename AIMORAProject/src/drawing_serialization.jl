@@ -228,16 +228,26 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "block_definition" => _drawing_optional_id(item.block_definition),
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.entities]
-    projections = [Dict(
-        "identity" => _drawing_identity(item.identity),
-        "view" => _drawing_id(item.view),
-        "semantic_projection" => _drawing_id(item.semantic_projection),
-        "layer" => _drawing_id(item.layer),
-        "position" => _drawing_coordinate(item.position),
-        "rotation_degrees" => _drawing_exact(item.rotation_degrees),
-        "scale" => _drawing_exact(item.scale),
-        "provenance" => _drawing_provenance(item.provenance),
-    ) for item in workspace.projections]
+    projections = map(workspace.projections) do item
+        record = Dict(
+            "identity" => _drawing_identity(item.identity),
+            "view" => _drawing_id(item.view),
+            "semantic_projection" => _drawing_id(item.semantic_projection),
+            "layer" => _drawing_id(item.layer),
+            "position" => _drawing_coordinate(item.position),
+            "rotation_degrees" => _drawing_exact(item.rotation_degrees),
+            "scale" => _drawing_exact(item.scale),
+            "provenance" => _drawing_provenance(item.provenance),
+        )
+        if !isempty(item.terminal_bindings)
+            record["terminal_bindings"] = [Dict(
+                "terminal" => _drawing_id(binding.terminal),
+                "symbol" => binding.symbol,
+                "visual_port" => binding.visual_port,
+            ) for binding in item.terminal_bindings]
+        end
+        record
+    end
     routes = [Dict(
         "identity" => _drawing_identity(item.identity),
         "view" => _drawing_id(item.view),
@@ -477,8 +487,25 @@ function _parse_drawing_workspace(payload)
         DrawingEntity(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["container"], "container id")), ProjectId(_drawing_string(table["layer"], "layer id")), ProjectId(_drawing_string(table["kind"], "entity kind")), points, provenance(table["provenance"]); style = optional_id(table["style"], "style id"), block_definition = optional_id(table["block_definition"], "block id"))
     end
     projections = map(_drawing_array(root["projections"], "projections")) do value
-        table = _drawing_map(value, ["identity", "view", "semantic_projection", "layer", "position", "rotation_degrees", "scale", "provenance"], "drawing projection")
-        DrawingProjection(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["view"], "view id")), ProjectId(_drawing_string(table["semantic_projection"], "semantic projection id")), ProjectId(_drawing_string(table["layer"], "layer id")), _parse_drawing_coordinate(table["position"]), _parse_drawing_exact(table["rotation_degrees"]), _parse_drawing_exact(table["scale"]), provenance(table["provenance"]))
+        keys = ["identity", "view", "semantic_projection", "layer", "position",
+            "rotation_degrees", "scale", "provenance"]
+        value isa AbstractDict && haskey(value, "terminal_bindings") && push!(keys, "terminal_bindings")
+        table = _drawing_map(value, keys, "drawing projection")
+        bindings = DrawingTerminalBinding[]
+        for item in _drawing_array(get(table, "terminal_bindings", Any[]), "terminal bindings")
+            binding = _drawing_map(item, ["terminal", "symbol", "visual_port"], "terminal binding")
+            push!(bindings, DrawingTerminalBinding(
+                ProjectId(_drawing_string(binding["terminal"], "terminal id")),
+                _drawing_string(binding["symbol"], "registered symbol"),
+                _drawing_string(binding["visual_port"], "visual port")))
+        end
+        DrawingProjection(_parse_drawing_identity(table["identity"]),
+            ProjectId(_drawing_string(table["view"], "view id")),
+            ProjectId(_drawing_string(table["semantic_projection"], "semantic projection id")),
+            ProjectId(_drawing_string(table["layer"], "layer id")),
+            _parse_drawing_coordinate(table["position"]), _parse_drawing_exact(table["rotation_degrees"]),
+            _parse_drawing_exact(table["scale"]), provenance(table["provenance"]);
+            terminal_bindings = bindings)
     end
     routes = map(_drawing_array(root["routes"], "routes")) do value
         table = _drawing_map(value, ["identity", "view", "layer", "semantic_connection", "points", "style", "provenance"], "drawing route")
