@@ -7,6 +7,7 @@ import Base: isvalid
 using JSON3
 using PrecompileTools: @compile_workload
 import AIMORACatalogs
+import AIMORALayout
 import AIMORAProject
 import AIMORASymbols
 using Dates

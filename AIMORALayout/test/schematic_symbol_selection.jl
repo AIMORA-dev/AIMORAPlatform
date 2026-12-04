@@ -78,6 +78,26 @@ import AIMORACatalogs, SHA
         @test only(projection.terminal_bindings) == binding
         @test first(route.points) == translate_drawing_coordinate(projection.position,
             last(registered_terminal_anchor(terminal, symbol, "right")))
+        line_id = ProjectId("entity.authored.line")
+        line = DrawingEntity(ObjectIdentity(line_id), view_id, layer_id, ProjectId("entity.line"),
+            [DrawingCoordinate(310//1, 150//1), DrawingCoordinate(335//1, 150//1)], source)
+        authored = replay_commands(generated, plan_drafting_edit(generated, ProjectId("action.line");
+            additions = [line]).commands)
+        authored = replay_commands(authored, plan_drafting_group_creation(authored,
+            ProjectId("action.group"), view_id, [line_id], "Authored notes").commands)
+        authored = replay_commands(authored, plan_drafting_selection_set_creation(authored,
+            ProjectId("action.selection"), view_id, [line_id], "Authored notes").commands)
+        authored = replay_commands(authored, plan_drafting_link_update(authored, ProjectId("action.link"),
+            view_id, [line_id], "https://example.org/drawing").commands)
+        for materialize_pages in (true, false)
+            relayout = LayoutRequest(view_id, layer_id, source; mode = LayoutFull,
+                options = LayoutOptions(; materialize_pages))
+            result = generate_schematic(authored, relayout).project
+            @test result.drawings.entities == authored.drawings.entities
+            @test result.drawings.groups == authored.drawings.groups
+            @test result.drawings.selection_sets == authored.drawings.selection_sets
+            @test result.drawings.links == authored.drawings.links
+        end
         mktempdir() do directory
             destination = joinpath(directory, "bound")
             @test !isnothing(save_project_directory(destination, generated).value)

@@ -40,6 +40,59 @@ function _semantic_sld_plan(
     )
 end
 
+export plan_layout_drawing_edit, plan_layout_drawing_replay
+
+const LayoutDrawingRecord = Union{DrawingDocument,DrawingView,DrawingSheet,DrawingViewport,
+    DrawingEntity,DrawingProjection,DrawingRoute,DrawingLabel}
+
+"""Turn a canonical layout's view changes into one revisioned drawing edit."""
+function plan_layout_drawing_edit(project::CanonicalProject, action::ProjectId,
+    target::DrawingWorkspace)
+    before = _drawing_record_map(_drawing_records(project.drawings))
+    after = _drawing_record_map(_drawing_records(target))
+    patches = ProjectPatch[]
+    for id in sort!(collect(union(keys(before), keys(after))); by = id -> id.value)
+        old = get(before, id, nothing)
+        new = get(after, id, nothing)
+        old == new && continue
+        record = isnothing(new) ? old : new
+        record isa LayoutDrawingRecord || _semantic_fail(:unsupported_layout_record,
+            "Layout must preserve authored drawing records outside its presentation scope.")
+        patch = if isnothing(old)
+            AddDrawingRecordPatch(new)
+        elseif isnothing(new)
+            RemoveDrawingRecordPatch(id)
+        else
+            ReplaceDrawingRecordPatch(new)
+        end
+        push!(patches, patch)
+    end
+    isempty(patches) && return nothing
+    return _semantic_sld_plan(project, [
+        _semantic_sld_command(action, index, "layout", patch)
+        for (index, patch) in enumerate(patches)
+    ]; physical_topology_changed = false)
+end
+
+"""Replay a retained layout edit through the canonical drawing patches."""
+function plan_layout_drawing_replay(project::CanonicalProject, action::ProjectId, commands)
+    replay = ProjectCommand[]
+    for command in commands
+        patch = command.patch
+        record = if patch isa Union{AddDrawingRecordPatch,ReplaceDrawingRecordPatch}
+            patch.record
+        elseif patch isa RemoveDrawingRecordPatch
+            drawing_record(project.drawings, patch.owner)
+        else
+            nothing
+        end
+        record isa LayoutDrawingRecord || _semantic_fail(:invalid_layout_history,
+            "Layout history may only replay drawing records in the layout scope.")
+        push!(replay, _semantic_sld_command(action, length(replay) + 1, "layout_history", patch))
+    end
+    return _semantic_sld_plan(project, replay; physical_topology_changed = false)
+end
+
 """Plan placement of one Julia-owned asset and its view projection without deriving topology."""
 function plan_equipment_placement(
     project::CanonicalProject,

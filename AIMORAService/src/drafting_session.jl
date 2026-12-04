@@ -3,6 +3,13 @@ export DraftingSession, register_drafting_session!, drafting_revision
 
 include("drafting_history.jl")
 
+const _DRAFTING_LAYOUT_MODES = Dict(
+    "layout.initial" => AIMORALayout.LayoutInitial,
+    "layout.full" => AIMORALayout.LayoutFull,
+    "layout.local" => AIMORALayout.LayoutLocal,
+    "layout.incremental" => AIMORALayout.LayoutIncremental,
+)
+
 """Canonical Julia drawing state owned by one open service project."""
 mutable struct DraftingSession
     revision::AIMORAProject.ProjectRevision
@@ -666,6 +673,7 @@ function _drafting_description(session::DraftingSession)
     append!(description["edit_operations"], ["measure.distance", "measure.area"])
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
+    append!(description["edit_operations"], sort!(collect(keys(_DRAFTING_LAYOUT_MODES))))
     return _bounded_drafting_response(session, description)
 end
 
@@ -802,6 +810,40 @@ function _drafting_points(request)
     return points
 end
 
+function _drafting_layout_plan(session::DraftingSession, action, mode, selection)
+    project = session.revision.project
+    view = AIMORAProject.drawing_record(project.drawings, session.view)
+    isnothing(view.semantic_view) && throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
+        "Automatic layout requires a schematic model-space view."))
+    focus = AIMORAProject.ProjectId[]
+    if mode in (AIMORALayout.LayoutLocal, AIMORALayout.LayoutIncremental)
+        semantic_owners = Dict(projection.identity.id => projection.semantic_owner
+            for projection in project.graphs.view_projections if projection.view == view.semantic_view)
+        owners = Set(values(semantic_owners))
+        visual_owners = Dict(projection.identity.id => semantic_owners[projection.semantic_projection]
+            for projection in project.drawings.projections if projection.view == session.view)
+        for id in selection
+            owner = get(visual_owners, id, id)
+            owner in owners || throw(ServiceError("INVALID_REQUEST",
+                "Choose schematic equipment or nodes in the active view for focused layout."))
+            push!(focus, owner)
+        end
+        isempty(focus) && throw(ServiceError("INVALID_REQUEST",
+            "Choose schematic equipment or nodes in the active view for focused layout."))
+        unique!(focus)
+    end
+    request = AIMORALayout.LayoutRequest(session.view, session.layer, view.provenance; mode, focus)
+    result = try
+        AIMORALayout.generate_schematic(project, request)
+    catch error
+        error isa ArgumentError || rethrow()
+        throw(ServiceError("SEMANTIC_EDIT_REJECTED", error.msg))
+    end
+    result.project.graphs == project.graphs || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
+        "This layout needs a new semantic view inventory. Generate a separate project for review."))
+    return AIMORAProject.plan_layout_drawing_edit(project, action, result.project.drawings)
+end
+
 function _drafting_plan(session::DraftingSession, request)
     project = session.revision.project
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
@@ -819,6 +861,11 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
+    layout_mode = get(_DRAFTING_LAYOUT_MODES, operation, nothing)
+    if !isnothing(layout_mode)
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Automatic layout does not accept drawing points."))
+        return _drafting_layout_plan(session, action, layout_mode, selection)
+    end
     merge_adjacent = get(request["attributes"], "merge_adjacent_vertices", false)
     merge_adjacent isa Bool || throw(ServiceError("INVALID_REQUEST", "Vertex merging must be a boolean."))
     if operation == "modify.move" && length(selection) == 1 &&
@@ -1069,6 +1116,7 @@ function _drafting_plan(session::DraftingSession, request)
         isempty(history) && throw(ServiceError("DRAFTING_HISTORY_EMPTY", "No retained drawing edit is available."))
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
+        entry.layout && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
     if operation in ("modify.explode_paths", "modify.join_lines")
@@ -1575,9 +1623,15 @@ function _commit_drafting!(session::DraftingSession, request)
             end
         end
         plan = _drafting_plan(session, request)
+        if isnothing(plan)
+            return _bounded_drafting_response(session, merge(_drafting_description(session), Dict{String,Any}(
+                "status" => "accepted", "changed_owner_ids" => String[], "affected_view_ids" => String[],
+                "invalidations" => String[], "issues" => Any[])))
+        end
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
         history_entry = history_operation ? nothing : DraftingHistoryEntry(plan.commands,
-            AIMORAProject.inverse_commands(session.revision.project, plan.commands))
+            AIMORAProject.inverse_commands(session.revision.project, plan.commands);
+            layout = haskey(_DRAFTING_LAYOUT_MODES, request["operation"]))
         transaction = AIMORAProject.begin_project_transaction(session.revision)
         if plan isa AIMORAProject.SemanticSldEditPlan
             AIMORAProject.apply_semantic_sld_edit!(transaction, plan)

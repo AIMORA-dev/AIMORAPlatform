@@ -3,10 +3,11 @@ struct DraftingHistoryEntry
     forward::AIMORAProject.CanonicalList{AIMORAProject.ProjectCommand}
     backward::AIMORAProject.CanonicalList{AIMORAProject.ProjectCommand}
     retained_bytes::Int
-    function DraftingHistoryEntry(forward, backward)
+    layout::Bool
+    function DraftingHistoryEntry(forward, backward; layout::Bool = false)
         saved_forward = AIMORAProject.CanonicalList{AIMORAProject.ProjectCommand}(collect(forward))
         saved_backward = AIMORAProject.CanonicalList{AIMORAProject.ProjectCommand}(collect(backward))
-        return new(saved_forward, saved_backward, Base.summarysize((saved_forward, saved_backward)))
+        return new(saved_forward, saved_backward, Base.summarysize((saved_forward, saved_backward)), layout)
     end
 end
 

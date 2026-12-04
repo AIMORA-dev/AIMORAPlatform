@@ -1035,10 +1035,13 @@ function _materialize_pages(
         layers = collect(workspace.layers),
         styles = collect(workspace.styles),
         blocks = collect(workspace.blocks),
+        groups = collect(workspace.groups),
+        selection_sets = collect(workspace.selection_sets),
         entities = collect(workspace.entities),
         projections = collect(workspace.projections),
         routes = collect(workspace.routes),
         labels = collect(workspace.labels),
+        links = collect(workspace.links),
         locks = collect(workspace.locks),
     )
 end
@@ -1061,10 +1064,13 @@ function _layout_workspace(project::CanonicalProject, request::LayoutRequest, sy
         layers = collect(project.drawings.layers),
         styles = collect(project.drawings.styles),
         blocks = collect(project.drawings.blocks),
+        groups = collect(project.drawings.groups),
+        selection_sets = collect(project.drawings.selection_sets),
         entities = _merge_records(project.drawings.entities, entity_records),
         projections = _merge_records(project.drawings.projections, projection_records),
         routes = _merge_records(project.drawings.routes, route_records),
         labels = _merge_records(project.drawings.labels, label_records),
+        links = collect(project.drawings.links),
         locks = collect(project.drawings.locks),
     )
     no_initial_placement_change =
