@@ -69,6 +69,14 @@ using Test
             rm(cache; recursive = true)
             @test project_view_hash(open_project(relocated).value.project) == project_view_hash(project)
             if domain == electrical_ac_domain()
+                stage = mkdir(joinpath(root, "ConcurrentStage"))
+                write(joinpath(stage, "project.aimora.yaml"), before)
+                occupied = mkdir(joinpath(root, "ConcurrentDestination"))
+                @test_throws SemanticValidationError AIMORAProject._publish_new_project_directory(
+                    stage, occupied)
+                @test isempty(readdir(occupied))
+                @test read(joinpath(stage, "project.aimora.yaml")) == before
+
                 verifier = joinpath(@__DIR__, "project_directory_verifier.jl")
                 owner_environment = dirname(Base.active_project())
                 command = `$(Base.julia_cmd()) --startup-file=no --threads=1 --project=$owner_environment $verifier $relocated $(project_physics_hash(project).sha256) $(project_view_hash(project).sha256)`
