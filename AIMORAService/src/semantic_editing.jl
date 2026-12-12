@@ -4,6 +4,7 @@ Base.@kwdef struct SemanticEditProvider
     describe::Union{Nothing,Function} = nothing
     save::Union{Nothing,Function} = nothing
     run_study::Union{Nothing,Function} = nothing
+    describe_sheets::Union{Nothing,Function} = nothing
 end
 
 function register_semantic_edit_provider!(

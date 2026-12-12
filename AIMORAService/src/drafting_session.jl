@@ -55,6 +55,7 @@ function register_drafting_session!(
     _drafting_description(session)
     provider = SemanticEditProvider(
         commit = request -> _commit_drafting!(session, request),
+        describe_sheets = parameters -> _describe_drafting_sheets(session, parameters),
         describe = () -> merge(_drafting_description(session),
             Dict("can_save" => endswith(lowercase(registered_path), ".aimora.yaml"),
                 "equipment_catalog" => AIMORACatalogs.native_equipment_library_document(; authoring = true),
@@ -956,6 +957,40 @@ function _drafting_views(project, view_id, limits)
             "sheet_id" => id.value))
     end
     return rows
+end
+
+# Read a contiguous range in document order without changing session.view,
+# selection or history. Limit the combined response while building it.
+function _describe_drafting_sheets(session::DraftingSession, parameters)
+    revision = drafting_revision(session)
+    _required_semantic_revision(parameters) == revision ||
+        throw(ServiceError("REVISION_CONFLICT", "The drawing changed before plotting."))
+    selection = parameters["sheet_range"]
+    selection isa AbstractDict || throw(ServiceError("INVALID_REQUEST", "Expected a sheet range."))
+    start = _required_nonnegative_integer(selection, "first")
+    stop = _required_nonnegative_integer(selection, "last")
+    project = session.revision.project
+    view = AIMORAProject.drawing_record(project.drawings, session.view)
+    document = AIMORAProject.drawing_record(project.drawings, view.document)
+    1 <= start <= stop <= length(document.sheets) || throw(ServiceError(
+        "INVALID_REQUEST", "Choose a page range from this drawing document."))
+    stop - start < session.limits.max_semantic_ids || throw(ServiceError(
+        "RESOURCE_TOO_LARGE", "Too many sheets. Choose a smaller page range."))
+    remaining = session.limits.max_control_frame_bytes - 1024
+    pages = Dict{String,Any}[]
+    points, ports = Ref(0), Ref(0)
+    for position in start:stop
+        sheet = AIMORAProject.drawing_record(project.drawings, document.sheets[position])
+        scene = _drafting_scene(project, sheet.view, session.limits;
+            point_count = points, port_count = ports)
+        page = Dict{String,Any}("position" => position, "view" => sheet.view.value,
+            "name" => sheet.name, "scene" => scene)
+        remaining -= ncodeunits(JSON3.write(page)) + 1
+        remaining >= 0 || throw(ServiceError(
+            "RESOURCE_TOO_LARGE", "The sheet set exceeds the display budget. Choose fewer pages."))
+        push!(pages, page)
+    end
+    return _bounded_drafting_response(session, Dict("revision" => revision, "pages" => pages))
 end
 
 function _drafting_description(session::DraftingSession; view_id = session.view)

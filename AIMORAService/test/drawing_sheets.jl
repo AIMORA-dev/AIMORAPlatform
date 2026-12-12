@@ -74,6 +74,21 @@ end
         @test save()["saved"]
         saved = read(path)
         before_rejections = describe()
+        book(first, last; base = revision[]) = AIMORAService.dispatch_request!(
+            state, "plot", "project.describe", Dict("project_id" => project_id,
+                "base_revision" => base, "sheet_range" => Dict("first" => first, "last" => last))).result
+        output = book(1, 2)
+        @test output["revision"] == before_rejections["revision"]
+        pages = output["pages"]
+        @test getindex.(pages, "view") == [detail["id"], plan["id"]]
+        @test [page["scene"]["paper"]["width"] for page in pages] == [210, 420]
+        @test [only(page["scene"]["items"])["points"][1] for page in pages] == [[5, 15], [5, 5]]
+        @test only(book(2, 2)["pages"]) == last(pages)
+        @test_throws ServiceError book(2, 1)
+        @test_throws ServiceError book(1, 3)
+        @test_throws ServiceError book(true, 1)
+        @test_throws ServiceError book(1, 2; base = created_revision)
+        @test describe() == before_rejections
         @test_throws ServiceError create("plan", "420", "297")
         @test_throws ServiceError create("Invalid", "0", "297")
         @test_throws ServiceError edit("sheet.reorder", [detail["sheet_id"], "sheet.foreign"])
