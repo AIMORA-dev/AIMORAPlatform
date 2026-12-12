@@ -303,6 +303,13 @@ end
         @test first_label.anchor == AIMORAProject.DrawingCoordinate(
             AIMORAProject.parse_exact_decimal("4"), AIMORAProject.parse_exact_decimal("5"))
 
+        exchange = AIMORAService.dispatch_request!(state, "bound-label", "project.describe",
+            Dict("project_id" => project_id, "base_revision" => revision[],
+                "dxf_view" => first_label.view.value)).result
+        @test exchange["unsupported"] == [first_label.identity.id.value]
+        @test exchange["text_count"] == 0
+        @test !haskey(exchange, "dxf")
+
         updated = edit_reference("Bus A - 11 kV", [6.0, 7.0])
         @test length(updated["drawing_scene"]["items"]) == 1
         save_project()

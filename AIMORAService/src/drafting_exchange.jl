@@ -97,7 +97,20 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
             push!(entities, formats.DxfPolyline(identity..., points))
         end
     end
-    for collection in (drawings.routes, drawings.projections, drawings.labels,
+    for label in drawings.labels
+        label.view == session.view || continue
+        reserve_item()
+        layer = layers[label.layer]
+        if !isnothing(label.style) || !isnothing(label.bound_owner) ||
+            !layer.visible || !layer.printable || !formats.dxf_plain_text(label.text)
+            push!(rejected, label.identity.id.value)
+            continue
+        end
+        # Studio's default 10 pt expressed as nominal millimetres, independent of screen DPI.
+        push!(entities, formats.DxfText(label.identity.id.value, label.layer.value, layer.name,
+            _dxf_point(label.anchor), 10 * 25.4 / 72, label.text))
+    end
+    for collection in (drawings.routes, drawings.projections,
         drawings.groups, drawings.selection_sets)
         for record in collection
             record.view == session.view || continue
@@ -113,11 +126,12 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
             push!(rejected, record.identity.id.value)
         end
     end
+    labels = count(entity -> entity isa formats.DxfText, entities)
     lines = count(entity -> entity isa formats.DxfLine, entities)
     paths = count(entity -> entity isa formats.DxfPolyline, entities)
     result = Dict{String,Any}("revision" => revision, "view" => session.view.value,
         "line_count" => lines, "polyline_count" => paths,
-        "curve_count" => length(entities) - lines - paths,
+        "curve_count" => length(entities) - lines - paths - labels, "text_count" => labels,
         "unsupported" => sort!(rejected))
     if isempty(rejected) && !isempty(entities)
         result["dxf"] = try

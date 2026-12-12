@@ -99,11 +99,28 @@ end
         @test occursin("0\r\nCIRCLE\r\n", curves["dxf"])
         label = edit("draw.text", String[], [[3.0, 4.0]]; attributes = Dict("text" => "Feeder A"))
         mixed = exchange()
-        @test mixed["unsupported"] == label["changed_owner_ids"]
+        @test isempty(mixed["unsupported"])
+        @test mixed["text_count"] == 1
+        @test occursin(only(label["changed_owner_ids"]), mixed["dxf"])
+        @test occursin("AcDbText\r\n10\r\n3.0\r\n20\r\n-4.0\r\n", mixed["dxf"])
+        @test occursin("1\r\nFeeder A\r\n", mixed["dxf"])
         @test mixed["line_count"] == 1
         @test mixed["polyline_count"] == 2
         @test mixed["curve_count"] == 4
-        @test !haskey(mixed, "dxf")
+        edit("modify.appearance", label["changed_owner_ids"]; attributes = Dict("font_bold" => true))
+        @test exchange()["unsupported"] == label["changed_owner_ids"]
+        @test !haskey(exchange(), "dxf")
+        edit("edit.undo")
+        @test exchange()["text_count"] == 1
+        edit("edit.redo")
+        @test !haskey(exchange(), "dxf")
+        edit("edit.undo")
+        for text in ("%%d", raw"\(x_1\)", "two\nlines")
+            invalid = edit("draw.text", String[], [[1.0, 2.0]]; attributes = Dict("text" => text))
+            @test exchange()["unsupported"] == invalid["changed_owner_ids"]
+            @test !haskey(exchange(), "dxf")
+            edit("edit.undo")
+        end
         edit("edit.undo")
         @test exchange()["line_count"] == 1
         @test describe()["can_redo"]

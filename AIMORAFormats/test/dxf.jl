@@ -69,3 +69,22 @@ end
         @test_throws ArgumentError write_dxf_entities([invalid], "model.a", revision)
     end
 end
+
+@testset "Editable single-line DXF text" begin
+    label(text, anchor = (-1.0, 2.0), height = 3.5) =
+        DxfText("label.a", "layer.a", "Notes", anchor, height, text)
+    drawing(item) = write_dxf_entities([item], "model.a", repeat("b", 64))
+    content = "Feeder A - 50% load"
+    bytes = drawing(label(content))
+    @test occursin("0\r\nTEXT\r\n", bytes)
+    @test occursin("40\r\n3.5\r\n1\r\n$content\r\n7\r\nStandard\r\n", bytes)
+    @test occursin(repeat("a", 255), drawing(label(repeat("a", 255))))
+    for bad in ("", " ", " padded", "end ", "a\tB", "a\r\n0\r\nEOF", "a\0b", "a\x7fb",
+        "%%c", "^J", raw"\U+0041", raw"\(x\)", "%<field>%", "Ω", repeat("a", 256))
+        @test_throws ArgumentError drawing(label(bad))
+    end
+    @test_throws ArgumentError drawing(label(content, (Inf, 1.0)))
+    for height in (0.0, -1.0, Inf, NaN)
+        @test_throws ArgumentError drawing(label(content, (0.0, 0.0), height))
+    end
+end

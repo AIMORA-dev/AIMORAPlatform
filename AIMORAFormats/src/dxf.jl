@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-export DxfCircle, DxfArc, DxfEllipse, DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
+export DxfText, dxf_plain_text, DxfCircle, DxfArc, DxfEllipse, DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
 
 """An independent model-space line. Coordinates are Cartesian millimetres."""
 struct DxfLine
@@ -48,7 +48,42 @@ struct DxfEllipse
     ratio::Float64
 end
 
-const DxfEntity = Union{DxfLine,DxfPolyline,DxfCircle,DxfArc,DxfEllipse}
+"""Left-baseline model text. The reader chooses the STANDARD font."""
+struct DxfText
+    id::String
+    layer_id::String
+    layer::String
+    anchor::NTuple{2,Float64}
+    height_mm::Float64
+    text::String
+end
+
+# Exclude DXF escapes, fields, caret controls and Studio inline math.
+function dxf_plain_text(text::String)
+    return 1 <= ncodeunits(text) <= 255 && isascii(text) && strip(text) == text &&
+        !any(iscntrl, text) && !occursin(r"%%|%<|>%|[\\^]", text)
+end
+
+_dxf_kind(::DxfText) = "TEXT"
+
+function _validate_dxf_geometry(label::DxfText)
+    all(isfinite, label.anchor) && isfinite(label.height_mm) && label.height_mm > 0 &&
+        dxf_plain_text(label.text) ||
+        throw(ArgumentError("DXF TEXT requires a finite anchor, positive height and plain ASCII."))
+end
+
+function _dxf_geometry(pair, label::DxfText)
+    pair(100, "AcDbText")
+    pair(10, label.anchor[1])
+    pair(20, label.anchor[2])
+    pair(30, 0.0)
+    pair(40, label.height_mm)
+    pair(1, label.text)
+    pair(7, "Standard")
+    pair(100, "AcDbText")
+end
+
+const DxfEntity = Union{DxfText,DxfLine,DxfPolyline,DxfCircle,DxfArc,DxfEllipse}
 
 _dxf_kind(::DxfLine) = "LINE"
 _dxf_kind(::DxfPolyline) = "LWPOLYLINE"
