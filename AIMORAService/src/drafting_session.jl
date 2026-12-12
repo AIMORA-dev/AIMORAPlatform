@@ -248,6 +248,65 @@ function _drafting_equipment_caption(name, asset; electrical_only = false)
     return isempty(name) ? join(values, ", ") : name * " · " * join(values, ", ")
 end
 
+# Resolve the same projected insertion points, layer mask and viewport transform as the canvas.
+function _sheet_equipment_bindings(project, document, limits)
+    drawings = project.drawings
+    owners = Dict(record.identity.id => record.semantic_owner for record in project.graphs.view_projections)
+    visible = Set(layer.identity.id for layer in drawings.layers if layer.visible)
+    by_view = Dict{AIMORAProject.ProjectId,Vector{AIMORAProject.DrawingProjection}}()
+    for projection in drawings.projections
+        projection.layer in visible || continue
+        push!(get!(by_view, projection.view, AIMORAProject.DrawingProjection[]), projection)
+    end
+    pages = Dict{AIMORAProject.ProjectId,Vector{String}}()
+    number(value) = parse(Float64, string(value))
+    order = Dict(id => index for (index, id) in enumerate(document.sheets))
+    visits = 0
+    for viewport in sort!(collect(drawings.viewports); by = v -> get(order, v.sheet, 0))
+        haskey(order, viewport.sheet) || continue
+        paper = AIMORAProject.drawing_record(drawings, viewport.sheet)
+        corner, width, height = AIMORAProject.drawing_viewport_frame(paper, viewport)
+        layers = Set(viewport.visible_layers)
+        scale = number(viewport.scale)
+        sine, cosine = sincosd(number(viewport.rotation_degrees))
+        for projection in get(by_view, viewport.view, AIMORAProject.DrawingProjection[])
+            visits += 1
+            visits <= limits.max_semantic_points || throw(ServiceError("RESOURCE_TOO_LARGE",
+                "The schedule exceeds the viewport reference budget."))
+            projection.layer in layers || continue
+            owner = get(owners, projection.semantic_projection, nothing)
+            isnothing(owner) && continue
+            u, v = number(projection.position.x), number(projection.position.y)
+            x = number(viewport.origin.x) + scale * (cosine * u - sine * v)
+            y = number(viewport.origin.y) + scale * (sine * u + cosine * v)
+            number(corner.x) <= x <= number(corner.x) + number(width) &&
+                number(corner.y) <= y <= number(corner.y) + number(height) || continue
+            locator = string(order[viewport.sheet])
+            if !isnothing(paper.frame)
+                frame = paper.frame
+                m = number(frame.margin)
+                w, h = number(paper.width) - 2m, number(paper.height) - 2m
+                if m <= x <= w + m && m <= y <= h + m
+                    column = min(frame.columns, 1 + floor(Int, (x - m) * frame.columns / w))
+                    row = min(frame.rows - 1, floor(Int, (y - m) * frame.rows / h))
+                    locator *= "/" * string('A' + row, column)
+                end
+            end
+            refs = get!(pages, owner, String[])
+            locator in refs || push!(refs, locator)
+        end
+    end
+    rows = AIMORAReporting.SheetEquipmentBinding[]
+    for asset in project.asset_library.assets
+        id = asset.identity.id
+        symbol = something(_drafting_projection_symbol_id(asset, nothing), "")
+        push!(rows, AIMORAReporting.SheetEquipmentBinding(id.value,
+            AIMORAProject._circuit_device_name(project, asset), asset.asset_type.name.value,
+            symbol, _drafting_equipment_caption("", asset), get(pages, id, String[])))
+    end
+    return rows
+end
+
 function _drafting_scene(project, view_id, limits; layer_filter = nothing,
     point_count = Ref(0), port_count = Ref(0))
     items = Any[]
@@ -754,10 +813,57 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing,
             "scale" => display_number(window.scale), "rotation" => display_number(window.rotation_degrees),
             "model" => model))
     end
-    scene["paper"] = Dict("item_id" => string(parse(UInt64,
+    scene["paper"] = Dict{String,Any}("item_id" => string(parse(UInt64,
         bytes2hex(sha256(sheet.identity.id.value))[1:16]; base = 16)),
         "width" => display_number(sheet.width), "height" => display_number(sheet.height),
         "viewports" => windows)
+    function artwork_data(artwork)
+        point_count[] += 2 * length(artwork.rules) + length(artwork.cells)
+        point_count[] <= limits.max_semantic_points || throw(ServiceError(
+            "RESOURCE_TOO_LARGE", "The sheet artwork exceeds the drawing point budget."))
+        return Dict{String,Any}("rules" => collect.(artwork.rules),
+            "cells" => [Dict("rect" => collect(rect), "text" => text) for (rect, text) in artwork.cells])
+    end
+    if !isnothing(sheet.frame)
+        frame = sheet.frame
+        artwork = AIMORAReporting.sheet_frame_artwork(display_number(sheet.width),
+            display_number(sheet.height), display_number(frame.margin), frame.columns, frame.rows)
+        scene["paper"]["frame"] = merge(artwork_data(artwork), Dict{String,Any}(
+            "margin" => _engineering_decimal_text(frame.margin), "columns" => frame.columns, "rows" => frame.rows))
+    end
+    if !isnothing(sheet.index)
+        document = AIMORAProject.drawing_record(project.drawings, sheet.document)
+        index = sheet.index
+        assets = index.equipment || index.legend ? _sheet_equipment_bindings(project, document, limits) :
+            AIMORAReporting.SheetEquipmentBinding[]
+        margin = isnothing(sheet.frame) ? 10.0 : display_number(sheet.frame.margin)
+        notes = collect(index.notes)
+        data = Dict{String,Any}("equipment" => index.equipment, "legend" => index.legend,
+            "notes" => notes, "asset_ids" => [a.id for a in assets])
+        try
+            artwork = AIMORAReporting.sheet_index_artwork(display_number(sheet.width),
+                display_number(sheet.height), margin, index.equipment, index.legend, notes, assets)
+            merge!(data, artwork_data(artwork))
+        catch err
+            err isa ArgumentError || rethrow()
+            # Preserve the editable drawing if a later asset addition outgrows this page.
+            data["warning"] = err.msg
+        end
+        scene["paper"]["index"] = data
+    end
+    if !isnothing(sheet.title)
+        document = AIMORAProject.drawing_record(project.drawings, sheet.document)
+        number = findfirst(==(sheet.identity.id), document.sheets)
+        revisions = [(r.revision, r.description, r.author, r.approver) for r in sheet.title.revisions]
+        binding = AIMORAReporting.SheetTitleBinding(project.metadata.identity.id.value, sheet.identity.id.value,
+            project.metadata.name, sheet.name, number, length(document.sheets), revisions)
+        margin = isnothing(sheet.frame) ? 10.0 : display_number(sheet.frame.margin)
+        artwork = AIMORAReporting.sheet_title_artwork(display_number(sheet.width),
+            display_number(sheet.height), margin, binding; top_aligned = sheet.title.top)
+        scene["paper"]["title"] = merge(artwork_data(artwork), Dict{String,Any}(
+            "project_id" => binding.project_id, "sheet_id" => binding.sheet_id,
+            "top" => sheet.title.top, "revisions" => collect.(revisions)))
+    end
     return scene
 end
 
@@ -848,7 +954,7 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
     push!(description["edit_operations"], "view.switch")
-    session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "viewport.create"])
+    session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create"])
     if session.inline_updates &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
         push!(description["edit_operations"], "conductor.connect")
@@ -1116,10 +1222,56 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
-    if operation in ("sheet.create", "sheet.reorder", "viewport.create")
+    if operation in ("sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create")
         session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
             "Sheet editing requires a compact project."))
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Sheet edits do not accept drawing points."))
+        if operation == "sheet.index"
+            isempty(selection) || throw(ServiceError("INVALID_REQUEST", "The index belongs to the active sheet."))
+            attributes = request["attributes"]
+            equipment = get(attributes, "equipment", nothing)
+            legend = get(attributes, "legend", nothing)
+            notes = get(attributes, "notes", nothing)
+            equipment isa Bool && legend isa Bool && notes isa AbstractVector && length(notes) <= 6 &&
+                all(line -> line isa AbstractString, notes) ||
+                throw(ServiceError("INVALID_REQUEST", "Specify the schedule, legend and up to six notes."))
+            index = if equipment || legend || !isempty(notes)
+                AIMORAProject.DrawingSheetIndex(equipment, legend, String[line for line in notes])
+            end
+            return AIMORAProject.plan_sheet_index(project, action, session.view, index)
+        end
+        if operation == "sheet.title"
+            isempty(selection) || throw(ServiceError("INVALID_REQUEST", "Title blocks belong to the active sheet."))
+            rows = get(request["attributes"], "revisions", nothing)
+            rows isa AbstractVector && length(rows) <= 6 ||
+                throw(ServiceError("INVALID_REQUEST", "Provide at most six revision rows."))
+            revisions = AIMORAProject.DrawingSheetRevision[]
+            for row in rows
+                row isa AbstractVector && length(row) == 4 && all(v -> v isa AbstractString, row) ||
+                    throw(ServiceError("INVALID_REQUEST", "Expected revision, description, author and approver."))
+                push!(revisions, AIMORAProject.DrawingSheetRevision(row...))
+            end
+            top = get(request["attributes"], "top", false)
+            top isa Bool || throw(ServiceError("INVALID_REQUEST", "Specify the title block alignment."))
+            title = isempty(revisions) ? nothing : AIMORAProject.DrawingTitleBlock(revisions; top)
+            return AIMORAProject.plan_sheet_title(project, action, session.view, title)
+        end
+        if operation == "sheet.frame"
+            isempty(selection) || throw(ServiceError("INVALID_REQUEST", "Frames belong to the active sheet."))
+            attributes = request["attributes"]
+            enabled = get(attributes, "enabled", nothing)
+            enabled isa Bool || throw(ServiceError("INVALID_REQUEST", "Specify whether to display the frame."))
+            frame = if enabled
+                margin = AIMORAProject.parse_exact_decimal(_required_string(attributes, "margin"; maximum_bytes = 64))
+                columns, rows = map(("columns", "rows")) do key
+                    value = tryparse(Int, _required_string(attributes, key; maximum_bytes = 4))
+                    isnothing(value) && throw(ServiceError("INVALID_REQUEST", "Zone counts must be integers."))
+                    value
+                end
+                AIMORAProject.DrawingSheetFrame(margin, columns, rows)
+            end
+            return AIMORAProject.plan_sheet_frame(project, action, session.view, frame)
+        end
         if operation == "viewport.create"
             attributes = request["attributes"]
             model = AIMORAProject.ProjectId(_required_string(attributes, "model"; maximum_bytes = 1024))
@@ -1947,7 +2099,7 @@ function _commit_drafting!(session::DraftingSession, request)
         end
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
         operation = request["operation"]
-        history_kind = if operation in ("sheet.create", "sheet.reorder", "viewport.create")
+        history_kind = if operation in ("sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create")
             :sheet
         elseif haskey(_DRAFTING_LAYOUT_MODES, operation)
             :layout

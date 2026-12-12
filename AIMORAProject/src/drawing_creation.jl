@@ -113,3 +113,37 @@ function plan_drawing_viewport_creation(project::CanonicalProject, action::Proje
         _semantic_sld_command(action, 1, "viewport", AddDrawingRecordPatch(viewport)),
     ]; physical_topology_changed = false)
 end
+
+export DrawingSheetFrame, DrawingSheetRevision, DrawingTitleBlock, plan_sheet_frame, plan_sheet_title
+
+"""Replace only the active sheet's frame while keeping its paper view, order and model intact."""
+function plan_sheet_frame(project::CanonicalProject, action::ProjectId, view::ProjectId,
+    frame::Union{Nothing,DrawingSheetFrame})
+    return _plan_sheet_artwork(project, action, view; frame)
+end
+
+function plan_sheet_title(project::CanonicalProject, action::ProjectId, view::ProjectId,
+    title::Union{Nothing,DrawingTitleBlock})
+    return _plan_sheet_artwork(project, action, view; title)
+end
+
+export DrawingSheetIndex, plan_sheet_index
+
+function plan_sheet_index(project::CanonicalProject, action::ProjectId, view::ProjectId,
+    index::Union{Nothing,DrawingSheetIndex})
+    return _plan_sheet_artwork(project, action, view; sheet_index = index)
+end
+
+function _plan_sheet_artwork(project, action, view; frame = missing, title = missing, sheet_index = missing)
+    index = findfirst(item -> item.view == view, project.drawings.sheets)
+    isnothing(index) && _semantic_fail(:invalid_sheet_view, "Choose a paper sheet to edit its artwork.")
+    sheet = project.drawings.sheets[index]
+    replacement = DrawingSheet(sheet.identity, sheet.document, view, sheet.name, sheet.width,
+        sheet.height, sheet.provenance; frame = ismissing(frame) ? sheet.frame : frame,
+        title = ismissing(title) ? sheet.title : title,
+        index = ismissing(sheet_index) ? sheet.index : sheet_index)
+    sheet == replacement && return nothing
+    return _semantic_sld_plan(project, [
+        _semantic_sld_command(action, 1, "sheet_artwork", ReplaceDrawingRecordPatch(replacement)),
+    ]; physical_topology_changed = false)
+end

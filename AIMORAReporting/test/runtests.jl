@@ -193,3 +193,44 @@ end
         @test length(template_hash(template)) == 64
     end
 end
+
+@testset "Sheet frame zones use physical paper coordinates" begin
+    drawing = sheet_frame_artwork(420, 297, 10, 8, 4)
+    @test length(drawing.rules) == 24
+    @test length(drawing.cells) == 24
+    @test drawing.cells[1] == ((10.0, 0.0, 50.0, 10.0), "1")
+    @test drawing.cells[16] == ((360.0, 287.0, 50.0, 10.0), "8")
+    @test drawing.cells[end] == ((410.0, 217.75, 10.0, 69.25), "D")
+    @test_throws ArgumentError sheet_frame_artwork(10, 20, 5, 1, 1)
+    @test_throws ArgumentError sheet_frame_artwork(420, 297, 10, 1, 27)
+end
+
+@testset "Sheet title and revisions follow document order" begin
+    entries = [("A", "Initial design", "Designer", ""), ("B", "Update", "Designer", "Reviewer")]
+    binding = SheetTitleBinding("plant", "overview", "Plant", "Overview", 2, 3, entries)
+    artwork = sheet_title_artwork(297, 210, 10, binding)
+    upper = sheet_title_artwork(297, 210, 10, binding; top_aligned = true)
+    @test first(upper.cells)[1] == (127.0, 10.0, 160.0, 9.0)
+    @test last.(upper.cells) == last.(artwork.cells)
+    @test last.(artwork.cells)[1:3] == ["Plant", "Overview", "Sheet 2 / 3"]
+    @test last.(artwork.cells)[end-4:end] == ["Pending", "B", "Update", "Designer", "Reviewer"]
+    @test first(artwork.cells)[1] == (127.0, 162.0, 160.0, 9.0)
+    @test last(artwork.cells)[1] == (250.0, 193.0, 37.0, 7.0)
+    @test_throws ArgumentError sheet_title_artwork(160, 210, 10, binding)
+    @test_throws ArgumentError sheet_title_artwork(297, 210, 10,
+        SheetTitleBinding("plant", "overview", "Plant", "Overview", 4, 3, entries))
+end
+
+@testset "Sheet index groups symbols and preserves distinct assets" begin
+    rows = [SheetEquipmentBinding("r2", "R2", "Resistor", "passive.resistor", "5 Ω", ["2/A1"]),
+        SheetEquipmentBinding("r1", "R1", "Resistor", "passive.resistor", "2 Ω", ["1/A2", "3/B1"]),
+        SheetEquipmentBinding("cable", "C-01", "Power cable", "network.cable", "120 m", String[])]
+    index = sheet_index_artwork(297, 210, 10, true, true, ["For review"], rows)
+    labels = last.(index.cells)
+    @test labels[6:9] == ["C-01", "Power cable", "120 m", "Unplaced"]
+    @test labels[10:13] == ["R1", "Resistor", "2 Ω", "1/A2, 3/B1"]
+    @test count(==("passive.resistor"), labels) == 1
+    @test last(labels) == "1. For review"
+    @test_throws ArgumentError sheet_index_artwork(297, 50, 10, true, true, String[], rows)
+    @test_throws ArgumentError sheet_index_artwork(297, 210, 10, true, true, String[], [rows; rows])
+end

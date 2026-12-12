@@ -10,6 +10,7 @@ import AIMORA
 import AIMORACatalogs
 import AIMORALayout
 import AIMORAProject
+import AIMORAReporting
 import AIMORASymbols
 using Dates
 using SHA

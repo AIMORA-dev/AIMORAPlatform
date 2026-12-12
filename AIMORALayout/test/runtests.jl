@@ -223,7 +223,16 @@ end
     reorder = plan_drawing_sheet_reorder(first_result.project, ProjectId("action.reorder_sheets"),
         view, sheet_order)
     reordered = replay_commands(first_result.project, collect(reorder.commands))
-    regenerated = layout_project(reordered, request)
+    sheet = drawing_record(reordered.drawings, first(sheet_order))
+    border = DrawingSheetFrame(ExactDecimal(5, 0), 4, 4)
+    edit = plan_sheet_frame(reordered, ProjectId("action.add_frame"), sheet.view, border)
+    framed = replay_commands(reordered, collect(edit.commands))
+    regenerated = layout_project(framed, request)
+    @test drawing_record(regenerated.project.drawings, first(sheet_order)).frame == border
+    @test_throws ArgumentError AIMORALayout._materialize_pages(
+        framed.drawings, drawing_record(framed.drawings, view),
+        first_result.plan.pages[1:1], request)
+
     @test collect(only(regenerated.project.drawings.documents).sheets) == sheet_order
     @test project_physics_hash(regenerated.project) == project_physics_hash(reordered)
     locked = only(

@@ -169,6 +169,84 @@ Base.:(==)(left::DrawingDocument, right::DrawingDocument) =
     left.sheets == right.sheets &&
     left.provenance == right.provenance
 
+"""A paper border with numbered columns and lettered rows inside a uniform margin in mm."""
+struct DrawingSheetFrame
+    margin::ExactDecimal
+    columns::Int
+    rows::Int
+    function DrawingSheetFrame(margin::ExactDecimal, columns::Int, rows::Int)
+        exact_rational(margin) >= ExactRational(5) ||
+            _semantic_fail(:invalid_sheet_frame, "Allow at least 5 mm for the zone labels.")
+        1 <= columns <= 99 && 1 <= rows <= 26 ||
+            _semantic_fail(:invalid_sheet_frame, "Use 1–99 columns and 1–26 rows.")
+        return new(margin, columns, rows)
+    end
+end
+
+Base.:(==)(a::DrawingSheetFrame, b::DrawingSheetFrame) =
+    a.margin == b.margin && a.columns == b.columns && a.rows == b.rows
+
+"""Authored values in the sheet's revision table. A blank approver means pending."""
+struct DrawingSheetRevision
+    revision::String
+    description::String
+    author::String
+    approver::String
+    function DrawingSheetRevision(revision::AbstractString, description::AbstractString,
+        author::AbstractString, approver::AbstractString)
+        fields = map((revision, description, author, approver),
+            ("Revision", "Description", "Drawn by", "Approved by"), (12, 48, 24, 24)) do value, role, limit
+            text = _drawing_text(strip(value), role; allow_empty = role == "Approved by")
+            length(text) <= limit && !any(iscntrl, text) ||
+                _semantic_fail(:invalid_sheet_revision, "$role must fit on one line of at most $limit characters.")
+            text
+        end
+        return new(fields...)
+    end
+end
+
+Base.:(==)(a::DrawingSheetRevision, b::DrawingSheetRevision) =
+    a.revision == b.revision && a.description == b.description &&
+    a.author == b.author && a.approver == b.approver
+
+"""Project name, sheet name and page number are always derived from the owning document."""
+struct DrawingTitleBlock
+    revisions::CanonicalList{DrawingSheetRevision}
+    top::Bool
+    function DrawingTitleBlock(revisions::AbstractVector{DrawingSheetRevision}; top::Bool = false)
+        1 <= length(revisions) <= 6 ||
+            _semantic_fail(:invalid_sheet_revision, "Use one to six revision rows.")
+        allunique(lowercase(row.revision) for row in revisions) ||
+            _semantic_fail(:invalid_sheet_revision, "Revision identifiers must be distinct.")
+        return new(CanonicalList{DrawingSheetRevision}(revisions), top)
+    end
+end
+
+Base.:(==)(a::DrawingTitleBlock, b::DrawingTitleBlock) = a.revisions == b.revisions && a.top == b.top
+
+"""Options for a live document equipment schedule, symbol key and authored general notes."""
+struct DrawingSheetIndex
+    equipment::Bool
+    legend::Bool
+    notes::CanonicalList{String}
+    function DrawingSheetIndex(equipment::Bool, legend::Bool, notes::AbstractVector{<:AbstractString})
+        length(notes) <= 6 || _semantic_fail(:invalid_sheet_notes, "Enter up to six general notes.")
+        lines = String[]
+        for value in notes
+            line = _drawing_text(strip(value), "General note")
+            length(line) <= 72 && !any(iscntrl, line) ||
+                _semantic_fail(:invalid_sheet_notes, "Keep each general note on one line of at most 72 characters.")
+            push!(lines, line)
+        end
+        equipment || legend || !isempty(lines) ||
+            _semantic_fail(:empty_sheet_index, "Choose a schedule, legend or general note.")
+        return new(equipment, legend, CanonicalList{String}(lines))
+    end
+end
+
+Base.:(==)(a::DrawingSheetIndex, b::DrawingSheetIndex) =
+    a.equipment == b.equipment && a.legend == b.legend && a.notes == b.notes
+
 """One paper sheet linked to exactly one paper-space view."""
 struct DrawingSheet
     identity::ObjectIdentity
@@ -178,6 +256,9 @@ struct DrawingSheet
     width::ExactDecimal
     height::ExactDecimal
     provenance::ProvenanceSource
+    frame::Union{Nothing,DrawingSheetFrame}
+    title::Union{Nothing,DrawingTitleBlock}
+    index::Union{Nothing,DrawingSheetIndex}
 
     function DrawingSheet(
         identity::ObjectIdentity,
@@ -186,7 +267,10 @@ struct DrawingSheet
         name::AbstractString,
         width::ExactDecimal,
         height::ExactDecimal,
-        provenance::ProvenanceSource,
+        provenance::ProvenanceSource;
+        frame::Union{Nothing,DrawingSheetFrame} = nothing,
+        title::Union{Nothing,DrawingTitleBlock} = nothing,
+        index::Union{Nothing,DrawingSheetIndex} = nothing,
     )
         normalized = _drawing_text(name, "drawing sheet name")
         exact_rational(width) > ExactRational(0) &&
@@ -195,7 +279,25 @@ struct DrawingSheet
                 :invalid_sheet_geometry,
                 "drawing sheet width and height must be strictly positive",
             )
-        return new(identity, document, view, normalized, width, height, provenance)
+        if !isnothing(frame)
+            for (extent, divisions) in ((width, frame.columns), (height, frame.rows))
+                edge = exact_rational(frame.margin)
+                exact_rational(extent) >= edge + edge + ExactRational(10 * divisions) ||
+                    _semantic_fail(:invalid_sheet_frame, "Each frame zone needs at least 10 mm inside the margins.")
+            end
+        end
+        if !isnothing(title)
+            edge = isnothing(frame) ? ExactRational(10) : exact_rational(frame.margin)
+            exact_rational(width) >= edge + edge + ExactRational(160) &&
+                exact_rational(height) >= edge + edge + ExactRational(24 + 7 * length(title.revisions)) ||
+                _semantic_fail(:invalid_sheet_title, "Allow 160 mm width and room for the revision rows inside the border.")
+        end
+        if !isnothing(index)
+            edge = isnothing(frame) ? ExactRational(10) : exact_rational(frame.margin)
+            exact_rational(width) >= edge + edge + ExactRational(160) ||
+                _semantic_fail(:invalid_sheet_index, "Allow 160 mm width inside the border for the sheet index.")
+        end
+        return new(identity, document, view, normalized, width, height, provenance, frame, title, index)
     end
 end
 
@@ -206,6 +308,9 @@ Base.:(==)(left::DrawingSheet, right::DrawingSheet) =
     left.name == right.name &&
     left.width == right.width &&
     left.height == right.height &&
+    left.frame == right.frame &&
+    left.title == right.title &&
+    left.index == right.index &&
     left.provenance == right.provenance
 
 """One named layer with explicit screen and publication behavior."""

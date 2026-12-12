@@ -4,6 +4,31 @@ using AIMORAProject
 using AIMORAService
 using Test
 
+function sheet_actions(state, project_id, opened)
+    revision = Ref(opened["revision"])
+    serial = Ref(0)
+    describe() = AIMORAService.dispatch_request!(state, "describe", "project.describe",
+        Dict("project_id" => project_id)).result
+    function edit(operation, ids = String[], points = Vector{Float64}[];
+        attributes = Dict{String,Any}(), base = revision[])
+        serial[] += 1
+        transaction = "sheets-$(serial[])"
+        result = AIMORAService.dispatch_request!(state, transaction, "semantic.commit",
+            Dict{String,Any}("project_id" => project_id, "base_revision" => base,
+                "transaction_id" => transaction, "operation" => operation,
+                "semantic_ids" => ids, "points" => points, "attributes" => attributes)).result
+        revision[] = result["revision"]
+        return result
+    end
+    switch(id) = edit("view.switch"; attributes = Dict("view_id" => id))
+    create(name, width, height) = edit("sheet.create"; attributes =
+        Dict("name" => name, "width" => width, "height" => height))
+    sheets(reply) = [row for row in reply["drawing_views"] if row["space"] == "paper"]
+    save() = AIMORAService.dispatch_request!(state, "save", "project.save",
+        Dict("project_id" => project_id, "base_revision" => revision[])).result
+    return edit, switch, create, sheets, save, describe, revision
+end
+
 @testset "paper sheets preserve order and share one drawing history" begin
     mktempdir() do root
         configuration = ServiceConfiguration(endpoint = joinpath(root, "sheets.sock"),
@@ -14,28 +39,8 @@ using Test
             Dict("path" => path, "name" => "Sheet editing")).result
         project_id = opened["project_id"]
         model_id = opened["drawing_view_id"]
-        revision = Ref(opened["revision"])
-        serial = Ref(0)
+        edit, switch, create, sheets, save, describe, revision = sheet_actions(state, project_id, opened)
         initial = open_project(path).value.project
-        describe() = AIMORAService.dispatch_request!(state, "describe", "project.describe",
-            Dict("project_id" => project_id)).result
-        function edit(operation, ids = String[], points = Vector{Float64}[];
-            attributes = Dict{String,Any}(), base = revision[])
-            serial[] += 1
-            transaction = "sheets-$(serial[])"
-            result = AIMORAService.dispatch_request!(state, transaction, "semantic.commit",
-                Dict{String,Any}("project_id" => project_id, "base_revision" => base,
-                    "transaction_id" => transaction, "operation" => operation,
-                    "semantic_ids" => ids, "points" => points, "attributes" => attributes)).result
-            revision[] = result["revision"]
-            return result
-        end
-        switch(id) = edit("view.switch"; attributes = Dict("view_id" => id))
-        create(name, width, height) = edit("sheet.create"; attributes =
-            Dict("name" => name, "width" => width, "height" => height))
-        sheets(reply) = [row for row in reply["drawing_views"] if row["space"] == "paper"]
-        save() = AIMORAService.dispatch_request!(state, "save", "project.save",
-            Dict("project_id" => project_id, "base_revision" => revision[])).result
 
         @test opened["can_edit_sheets"]
         sizes = opened["drawing_sheet_sizes"]
@@ -126,7 +131,106 @@ using Test
         @test project_physics_hash(restored) == project_physics_hash(initial)
         @test only(restored.drawings.viewports).identity.id.value == frame["id"]
         @test AIMORAService._drafting_scene(restored, ProjectId(plan["id"]), configuration.limits) == added
+        border(; margin = "10", columns = "8", rows = "4", enabled = true) =
+            edit("sheet.frame"; attributes = Dict("margin" => margin, "columns" => columns,
+                "rows" => rows, "enabled" => enabled))
+        @test_throws ServiceError border(columns = "0")
+        @test_throws ServiceError border(rows = "27")
+        @test_throws ServiceError border(margin = "140")
+        @test describe()["drawing_scene"] == added
+        bordered = border()["drawing_scene"]
+        grid = bordered["paper"]["frame"]
+        @test length(grid["rules"]) == 24
+        @test length(grid["cells"]) == 24
+        @test bordered["paper"]["viewports"] == added["paper"]["viewports"]
+        @test bordered["items"] == added["items"]
+        @test edit("edit.undo")["drawing_scene"] == added
+        @test edit("edit.redo")["drawing_scene"] == bordered
+        @test border(enabled = false)["drawing_scene"] == added
+        @test edit("edit.undo")["drawing_scene"] == bordered
+        @test save()["saved"]
+        framed = open_project(path).value.project
+        @test project_physics_hash(framed) == project_physics_hash(initial)
+        @test AIMORAService._drafting_scene(framed, ProjectId(plan["id"]), configuration.limits) == bordered
+        title(rows; top = false) = edit("sheet.title"; attributes = Dict("revisions" => rows, "top" => top))["drawing_scene"]
+        drafted = ["A", "Initial design", "Designer", ""]
+        approved = ["B", "Reviewed line", "Designer", "Reviewer"]
+        @test_throws ServiceError title([drafted, drafted])
+        @test_throws ServiceError title([["", "Invalid", "Designer", ""]])
+        @test describe()["drawing_scene"] == bordered
+        titled = title([drafted, approved])
+        block = titled["paper"]["title"]
+        labels(scene) = [cell["text"] for cell in scene["paper"]["title"]["cells"]]
+        @test block["sheet_id"] == plan["sheet_id"]
+        @test block["project_id"] == initial.metadata.identity.id.value
+        @test block["revisions"] == [drafted, approved]
+        @test labels(titled)[1:3] == ["Sheet editing", "Plan", "Sheet 2 / 2"]
+        @test labels(titled)[end-4:end] == ["Pending", approved...]
+        @test titled["paper"]["frame"] == grid
+        @test edit("edit.undo")["drawing_scene"] == bordered
+        @test edit("edit.redo")["drawing_scene"] == titled
+        @test "Sheet 1 / 2" in labels(edit("sheet.reorder", original_order)["drawing_scene"])
+        @test edit("edit.undo")["drawing_scene"] == titled
+        upper = title([drafted, approved]; top = true)
+        @test upper["paper"]["title"]["top"]
+        @test first(upper["paper"]["title"]["cells"])["rect"][2] == 10
+        @test labels(upper) == labels(titled)
+        @test edit("edit.undo")["drawing_scene"] == titled
+        @test title([]) == bordered
+        @test edit("edit.undo")["drawing_scene"] == titled
+        @test save()["saved"]
+        issued = open_project(path).value.project
+        @test project_physics_hash(issued) == project_physics_hash(initial)
+        @test AIMORAService._drafting_scene(issued, ProjectId(plan["id"]), configuration.limits) == titled
+        @test !haskey(switch(detail["id"])["drawing_scene"]["paper"], "frame")
         @test switch(model_id)["drawing_scene"]["items"] == full_model
+        @test_throws ServiceError border()
+    end
+end
+
+@testset "Equipment references follow viewport projection and sheet order" begin
+    mktempdir() do root
+        configuration = ServiceConfiguration(endpoint = joinpath(root, "sheets.sock"),
+            session_token = repeat("f", 64), allowed_roots = [root])
+        state = AIMORAService.ServiceState(configuration)
+        path = joinpath(root, "drawing.aimora.yaml")
+        opened = AIMORAService.dispatch_request!(state, "create", "project.create",
+            Dict("path" => path, "name" => "Schedule", "mode" => "circuit")).result
+        project_id = opened["project_id"]
+        model_id = opened["drawing_view_id"]
+        edit, switch, create, sheets, save, describe, revision = sheet_actions(state, project_id, opened)
+        catalog = "aimora://catalog/system/passive.resistor@1.0.0"
+        placed = edit("equipment.place", [catalog], [[10, 20]];
+            attributes = Dict("catalog_id" => catalog, "assembly" => false))
+        tag = only(placed["equipment"])
+        layer = only(placed["drawing_layers"])["id"]
+        detail = only(sheets(create("Detail", "420", "297")))
+        summary = last(sheets(create("Index", "420", "297")))
+        switch(detail["id"])
+        edit("viewport.create", [layer]; attributes = Dict("model" => model_id, "margin" => "10",
+            "scale" => "2", "rotation" => "90", "offset_x" => "0", "offset_y" => "0"))
+        edit("sheet.frame"; attributes = Dict("enabled" => true, "columns" => "8",
+            "rows" => "4", "margin" => "10"))
+        switch(summary["id"])
+        index(notes) = edit("sheet.index"; attributes = Dict("equipment" => true,
+            "legend" => true, "notes" => notes))["drawing_scene"]
+        @test_throws ServiceError index([""])
+        result = index(["All dimensions in mm"])
+        table = result["paper"]["index"]
+        texts(scene) = [cell["text"] for cell in scene["paper"]["index"]["cells"]]
+        @test table["asset_ids"] == [tag["owner_id"]]
+        @test "R1" in texts(result)
+        @test "passive.resistor" in texts(result)
+        @test "1. All dimensions in mm" in texts(result)
+        # Rotation sends (10, 20) to (170, 168.5) on the first sheet.
+        @test "1/C4" in texts(result)
+        reversed = edit("sheet.reorder", [summary["sheet_id"], detail["sheet_id"]])["drawing_scene"]
+        @test "2/C4" in texts(reversed)
+        @test edit("edit.undo")["drawing_scene"] == result
+        @test edit("edit.redo")["drawing_scene"] == reversed
+        @test save()["saved"]
+        restored = open_project(path).value.project
+        @test AIMORAService._drafting_scene(restored, ProjectId(summary["id"]), configuration.limits) == reversed
     end
 end
 end

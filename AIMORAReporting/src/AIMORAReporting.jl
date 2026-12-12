@@ -8,6 +8,7 @@ using TOML
 using UUIDs
 
 include("types.jl")
+include("sheet_artwork.jl")
 include("canonical.jl")
 include("visuals.jl")
 include("providers.jl")

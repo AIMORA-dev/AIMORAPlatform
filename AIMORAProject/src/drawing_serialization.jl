@@ -160,7 +160,7 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "semantic_view" => _drawing_optional_id(item.semantic_view),
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.views]
-    sheets = [Dict(
+    sheets = [Dict{String,Any}(
         "identity" => _drawing_identity(item.identity),
         "document" => _drawing_id(item.document),
         "view" => _drawing_id(item.view),
@@ -169,6 +169,19 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "height" => _drawing_exact(item.height),
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.sheets]
+    for (sheet, data) in zip(workspace.sheets, sheets)
+        if !isnothing(sheet.index)
+            data["index"] = Dict{String,Any}("equipment" => sheet.index.equipment,
+                "legend" => sheet.index.legend, "notes" => collect(sheet.index.notes))
+        end
+        if !isnothing(sheet.title)
+            data["title"] = Dict("top" => sheet.title.top, "revisions" => [Dict("revision" => row.revision, "description" => row.description,
+                "author" => row.author, "approver" => row.approver) for row in sheet.title.revisions])
+        end
+        isnothing(sheet.frame) && continue
+        data["frame"] = Dict("margin" => _drawing_exact(sheet.frame.margin),
+            "columns" => sheet.frame.columns, "rows" => sheet.frame.rows)
+    end
     viewports = [Dict(
         "identity" => _drawing_identity(item.identity),
         "sheet" => _drawing_id(item.sheet),
@@ -443,8 +456,37 @@ function _parse_drawing_workspace(payload)
         DrawingView(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["document"], "document id")), _drawing_string(table["name"], "view name"), space, provenance(table["provenance"]); semantic_view = optional_id(table["semantic_view"], "semantic view id"))
     end
     sheets = map(_drawing_array(root["sheets"], "sheets")) do value
-        table = _drawing_map(value, ["identity", "document", "view", "name", "width", "height", "provenance"], "drawing sheet")
-        DrawingSheet(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["document"], "document id")), ProjectId(_drawing_string(table["view"], "view id")), _drawing_string(table["name"], "sheet name"), _parse_drawing_exact(table["width"]), _parse_drawing_exact(table["height"]), provenance(table["provenance"]))
+        fields = ["identity", "document", "view", "name", "width", "height", "provenance"]
+        value isa AbstractDict && haskey(value, "frame") && push!(fields, "frame")
+        value isa AbstractDict && haskey(value, "title") && push!(fields, "title")
+        value isa AbstractDict && haskey(value, "index") && push!(fields, "index")
+        table = _drawing_map(value, fields, "drawing sheet")
+        index = if haskey(table, "index")
+            row = _drawing_map(table["index"], ["equipment", "legend", "notes"], "sheet index")
+            DrawingSheetIndex(_drawing_bool(row["equipment"], "equipment"), _drawing_bool(row["legend"], "legend"),
+                String[_drawing_string(line, "note") for line in _drawing_array(row["notes"], "notes")])
+        end
+        title = if haskey(table, "title")
+            names = ["revision", "description", "author", "approver"]
+            revisions = DrawingSheetRevision[]
+            block = _drawing_map(table["title"], ["top", "revisions"], "title block")
+            for entry in _drawing_array(block["revisions"], "title revisions")
+                row = _drawing_map(entry, names, "sheet revision")
+                push!(revisions, DrawingSheetRevision((_drawing_string(row[k], k) for k in names)...))
+            end
+            DrawingTitleBlock(revisions; top = _drawing_bool(block["top"], "top alignment"))
+        end
+        frame = if haskey(table, "frame")
+            row = _drawing_map(table["frame"], ["margin", "columns", "rows"], "sheet frame")
+            any(row[key] isa Bool for key in ("columns", "rows")) &&
+                throw(ArgumentError("zone counts must be integers"))
+            DrawingSheetFrame(_parse_drawing_exact(row["margin"]),
+                _drawing_int(row["columns"], "columns"), _drawing_int(row["rows"], "rows"))
+        end
+        DrawingSheet(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["document"], "document id")),
+            ProjectId(_drawing_string(table["view"], "view id")), _drawing_string(table["name"], "sheet name"),
+            _parse_drawing_exact(table["width"]), _parse_drawing_exact(table["height"]),
+            provenance(table["provenance"]); frame, title, index)
     end
     viewports = map(_drawing_array(root["viewports"], "viewports")) do value
         table = _drawing_map(value, ["identity", "sheet", "view", "origin", "width", "height", "scale", "rotation_degrees", "visible_layers", "provenance"], "drawing viewport")

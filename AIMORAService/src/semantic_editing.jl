@@ -108,6 +108,9 @@ const _SEMANTIC_EDIT_OPERATIONS = Set([
     "layout.incremental",
     "view.switch",
     "sheet.create",
+    "sheet.frame",
+    "sheet.title",
+    "sheet.index",
     "sheet.reorder",
     "viewport.create",
     "draw.line",
@@ -193,7 +196,7 @@ function _commit_semantic_edit(state, parameters::AbstractDict)
             _required_string(parameters, "transaction_id"; maximum_bytes = 128),
         "operation" => operation,
         "semantic_ids" =>
-        _required_semantic_ids(state, parameters; allow_empty = whole_view_layout || operation in ("view.switch", "sheet.create", "clipboard.paste", "block.insert", "block.rename", "block.delete", "block.rebase", "measure.distance", "measure.area", "group.rename", "group.ungroup", "selection_set.rename", "selection_set.delete")),
+        _required_semantic_ids(state, parameters; allow_empty = whole_view_layout || operation in ("view.switch", "sheet.create", "sheet.frame", "sheet.title", "sheet.index", "clipboard.paste", "block.insert", "block.rename", "block.delete", "block.rebase", "measure.distance", "measure.area", "group.rename", "group.ungroup", "selection_set.rename", "selection_set.delete")),
         "points" => _required_display_points(state, parameters),
         "attributes" => _optional_semantic_attributes(state, parameters),
     )

@@ -961,6 +961,8 @@ function _materialize_pages(
         id -> !startswith(id.value, page_prefix),
         collect(document.views),
     )
+    previous = Dict(sheet.identity.id => sheet for sheet in workspace.sheets
+        if startswith(sheet.identity.id.value, page_prefix))
     generated_sheets = ProjectId[]
     usable_width = request.options.page_width - 2 * request.options.page_margin
     usable_height = request.options.page_height - 2 * request.options.page_margin
@@ -979,6 +981,7 @@ function _materialize_pages(
                 semantic_view = nothing,
             ),
         )
+        prior = get(previous, sheet_id, nothing)
         push!(
             sheets,
             DrawingSheet(
@@ -988,7 +991,10 @@ function _materialize_pages(
                 "Automatic layout page $(page.index)",
                 ExactDecimal(request.options.page_width, 0),
                 ExactDecimal(request.options.page_height, 0),
-                request.provenance,
+                request.provenance;
+                frame = isnothing(prior) ? nothing : prior.frame,
+                title = isnothing(prior) ? nothing : prior.title,
+                index = isnothing(prior) ? nothing : prior.index,
             ),
         )
         page_left, page_bottom = _position_tuple(page.lower_left)
@@ -1014,6 +1020,11 @@ function _materialize_pages(
         push!(generated_sheets, sheet_id)
     end
     generated_ids = Set(generated_sheets)
+    for (id, prior) in previous
+        if id ∉ generated_ids && any(!isnothing, (prior.frame, prior.title, prior.index))
+            throw(ArgumentError("Automatic layout would remove artwork on $(prior.name). Remove it before repaginating."))
+        end
+    end
     document_sheets = filter(
         id -> !startswith(id.value, page_prefix) || id in generated_ids,
         collect(document.sheets),

@@ -78,6 +78,8 @@ using SHA
     @test length(parsed.value.workspace.documents) == 1
     @test length(parsed.value.workspace.views) == 2
     @test length(parsed.value.workspace.sheets) == 1
+    @test isnothing(only(parsed.value.workspace.sheets).frame)
+    @test !occursin("\"frame\":", String(collect(first.value.bytes)))
     @test length(parsed.value.workspace.viewports) == 1
     @test length(parsed.value.workspace.layers) == 1
     @test length(parsed.value.workspace.styles) == 1
@@ -95,7 +97,7 @@ using SHA
     second_sheet_view = DrawingView(identity("view.paper_second"), document_id, "A3",
         DrawingPaperSpace, provenance)
     second_sheet = DrawingSheet(identity("sheet.a3"), document_id, second_sheet_view.identity.id,
-        "A3", decimal(420), decimal(297), provenance)
+        "A3", decimal(420), decimal(297), provenance; frame = DrawingSheetFrame(decimal(125, -1), 8, 4))
     sheet_order = [second_sheet.identity.id, sheet_id]
     ordered_document = DrawingDocument(document.identity, document.name,
         [model_view_id, paper_view_id, second_sheet_view.identity.id], sheet_order, provenance)
@@ -109,6 +111,9 @@ using SHA
     parsed_order = parse_drawing_workspace(collect(serialized_order.value.bytes))
     @test collect(only(parsed_order.value.workspace.documents).sheets) == sheet_order
     @test parsed_order.value.workspace == ordered_workspace
+    @test AIMORAProject.drawing_record(parsed_order.value.workspace, second_sheet.identity.id).frame == second_sheet.frame
+    invalid_frame = replace(String(collect(serialized_order.value.bytes)), "\"rows\":4" => "\"rows\":true")
+    @test !AIMORAFormats.format_succeeded(parse_drawing_workspace(invalid_frame))
 
     recovered = parse_drawing_workspace(collect(first.value.bytes); available_cache_hashes = Dict("previews/main.bin" => repeat("b", 64)))
     @test isempty(recovered.value.missing_cache_paths)
