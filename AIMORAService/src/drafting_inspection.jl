@@ -111,7 +111,8 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         else
             push!(editable_ratings, path)
             pushfirst!(ratings, (path, spec.label,
-                name == "electrical.resistance" ? _engineering_decimal_text(quantity.value) : text))
+                startswith(name, "electrical.") && scalar isa AIMORAProject.ExactDecimal ?
+                    _engineering_decimal_text(scalar) : text))
         end
     end
     fields = Dict(

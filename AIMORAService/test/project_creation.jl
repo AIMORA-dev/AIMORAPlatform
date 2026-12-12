@@ -97,6 +97,15 @@ end
         @test reopened["equipment"] == redone["equipment"]
         @test reopened["drawing_scene"] == redone["drawing_scene"]
         @test !reopened["modified"]
+
+        cable = edit("equipment.place", reopened["revision"];
+            entry = "aimora://catalog/system/network.cable@1.0.0")
+        row = only(filter(r -> r["name"] == "W1", cable["equipment"]))
+        inspected = send("inspector.describe", Dict("project_id" => project_id,
+            "asset_id" => row["owner_id"], "projection_id" => row["projection_id"],
+            "view_id" => reopened["drawing_view_id"]))
+        @test inspected["values"]["rating.electrical.length"]["value"] == "100"
+        @test !cable["can_run_transient"]
     end
 end
 
