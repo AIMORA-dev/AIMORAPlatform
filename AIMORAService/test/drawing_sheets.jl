@@ -29,6 +29,51 @@ function sheet_actions(state, project_id, opened)
     return edit, switch, create, sheets, save, describe, revision
 end
 
+@testset "model DXF is a read-only revision-bound drawing export" begin
+    mktempdir() do root
+        configuration = ServiceConfiguration(endpoint = joinpath(root, "export.sock"),
+            session_token = repeat("d", 64), allowed_roots = [root])
+        state = AIMORAService.ServiceState(configuration)
+        path = joinpath(root, "drawing.aimora.yaml")
+        opened = AIMORAService.dispatch_request!(state, "create", "project.create",
+            Dict("path" => path, "name" => "Line export")).result
+        project_id = opened["project_id"]
+        model = opened["drawing_view_id"]
+        edit, _, _, _, save, describe, revision = sheet_actions(state, project_id, opened)
+        function exchange(; view = model, base = revision[])
+            AIMORAService.dispatch_request!(state, "export", "project.describe",
+                Dict("project_id" => project_id, "base_revision" => base, "dxf_view" => view)).result
+        end
+        @test !haskey(exchange(), "dxf")
+        original = read(path)
+        first = edit("draw.line", String[], [[0.0, 1.0], [3.0, -2.0]])
+        owner = only(first["changed_owner_ids"])
+        prior = describe()
+        response = exchange()
+        @test response["line_count"] == 1
+        @test isempty(response["unsupported"])
+        @test occursin("1000\r\n" * owner * "\r\n", response["dxf"])
+        @test occursin("20\r\n-1.0\r\n", response["dxf"])
+        @test exchange() == response
+        @test_throws ServiceError exchange(base = opened["revision"])
+        @test_throws ServiceError exchange(view = "other.view")
+        @test describe() == prior
+        @test read(path) == original
+        circle = edit("draw.circle", String[], [[0.0, 0.0], [4.0, 0.0]])
+        mixed = exchange()
+        @test mixed["unsupported"] == circle["changed_owner_ids"]
+        @test mixed["line_count"] == 1
+        @test !haskey(mixed, "dxf")
+        edit("edit.undo")
+        @test exchange()["line_count"] == 1
+        @test describe()["can_redo"]
+        save()
+        saved = read(path)
+        @test occursin(owner, exchange()["dxf"])
+        @test read(path) == saved
+    end
+end
+
 @testset "paper sheets preserve order and share one drawing history" begin
     mktempdir() do root
         configuration = ServiceConfiguration(endpoint = joinpath(root, "sheets.sock"),

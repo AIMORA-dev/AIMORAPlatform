@@ -1008,6 +1008,7 @@ function _describe_drafting_sheets(session::DraftingSession, parameters)
     revision = drafting_revision(session)
     _required_semantic_revision(parameters) == revision ||
         throw(ServiceError("REVISION_CONFLICT", "The drawing changed before plotting."))
+    haskey(parameters, "dxf_view") && return _describe_dxf(session, parameters, revision)
     haskey(parameters, "plot_view") && return _model_plot_description(session, parameters, revision)
     selection = parameters["sheet_range"]
     selection isa AbstractDict || throw(ServiceError("INVALID_REQUEST", "Expected a sheet range."))
