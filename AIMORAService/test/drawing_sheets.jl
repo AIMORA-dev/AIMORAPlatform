@@ -59,10 +59,24 @@ end
         @test_throws ServiceError exchange(view = "other.view")
         @test describe() == prior
         @test read(path) == original
+        @test response["polyline_count"] == 0
+        points = [[0.0, 4.0], [8.0, 4.0], [8.0, 6.0]]
+        open_path = edit("draw.polyline", String[], points)
+        loop = edit("draw.polyline", String[], vcat(points, points[1:1]))
+        paths = exchange()
+        @test paths["line_count"] == 1
+        @test paths["polyline_count"] == 2
+        @test count("0\r\nLWPOLYLINE\r\n", paths["dxf"]) == 2
+        for item in (open_path, loop)
+            @test occursin(only(item["changed_owner_ids"]), paths["dxf"])
+        end
+        @test occursin("90\r\n3\r\n70\r\n1\r\n10\r\n0.0\r\n20\r\n-4.0\r\n", paths["dxf"])
+        @test exchange() == paths
         circle = edit("draw.circle", String[], [[0.0, 0.0], [4.0, 0.0]])
         mixed = exchange()
         @test mixed["unsupported"] == circle["changed_owner_ids"]
         @test mixed["line_count"] == 1
+        @test mixed["polyline_count"] == 2
         @test !haskey(mixed, "dxf")
         edit("edit.undo")
         @test exchange()["line_count"] == 1

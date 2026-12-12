@@ -13,25 +13,37 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
     drawings = project.drawings
     formats = AIMORAProject.AIMORAFormats
     layers = Dict(layer.identity.id => layer for layer in drawings.layers if layer.document == view.document)
-    lines = formats.DxfLine[]
+    entities = formats.DxfEntity[]
     rejected = String[]
     limit = session.limits.max_semantic_ids
     function reserve_item()
-        length(lines) + length(rejected) < limit ||
+        length(entities) + length(rejected) < limit ||
             throw(ServiceError("RESOURCE_TOO_LARGE", "Too many drawing items for DXF export."))
     end
     for entity in drawings.entities
         entity.container == session.view || continue
         reserve_item()
         layer = layers[entity.layer]
-        if entity.kind.value != "entity.line" || length(entity.points) != 2 ||
+        is_line = entity.kind.value == "entity.line" && length(entity.points) == 2
+        is_path = entity.kind.value == "entity.polyline" && 2 <= length(entity.points) <= 65535
+        if !(is_line || is_path) ||
             !isnothing(entity.style) || !isnothing(entity.block_definition) ||
             !layer.visible || !layer.printable
             push!(rejected, entity.identity.id.value)
             continue
         end
-        push!(lines, formats.DxfLine(entity.identity.id.value, entity.layer.value, layer.name,
-            _dxf_point(entity.points[1]), _dxf_point(entity.points[2])))
+        identity = (entity.identity.id.value, entity.layer.value, layer.name)
+        if is_line
+            push!(entities, formats.DxfLine(identity...,
+                _dxf_point(entity.points[1]), _dxf_point(entity.points[2])))
+        else
+            points = [_dxf_point(point) for point in entity.points]
+            if (first(points) == last(points)) != (first(entity.points) == last(entity.points))
+                push!(rejected, entity.identity.id.value)
+                continue
+            end
+            push!(entities, formats.DxfPolyline(identity..., points))
+        end
     end
     for collection in (drawings.routes, drawings.projections, drawings.labels,
         drawings.groups, drawings.selection_sets)
@@ -41,7 +53,7 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
             push!(rejected, record.identity.id.value)
         end
     end
-    owners = Set(line.id for line in lines)
+    owners = Set(entity.id for entity in entities)
     for collection in (drawings.links, drawings.locks)
         for record in collection
             record.owner.value in owners || continue
@@ -49,11 +61,13 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
             push!(rejected, record.identity.id.value)
         end
     end
+    lines = count(entity -> entity isa formats.DxfLine, entities)
     result = Dict{String,Any}("revision" => revision, "view" => session.view.value,
-        "line_count" => length(lines), "unsupported" => sort!(rejected))
-    if isempty(rejected) && !isempty(lines)
+        "line_count" => lines, "polyline_count" => length(entities) - lines,
+        "unsupported" => sort!(rejected))
+    if isempty(rejected) && !isempty(entities)
         result["dxf"] = try
-            formats.write_dxf_lines(lines, session.view.value, session.revision.id.sha256;
+            formats.write_dxf_entities(entities, session.view.value, session.revision.id.sha256;
                 max_bytes = session.limits.max_control_frame_bytes - 1024)
         catch err
             err isa ArgumentError || rethrow()

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-export DxfLine, write_dxf_lines
+export DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
 
 """An independent model-space line. Coordinates are Cartesian millimetres."""
 struct DxfLine
@@ -10,36 +10,87 @@ struct DxfLine
     stop::NTuple{2,Float64}
 end
 
+"""A straight-segment path in Cartesian millimetres. Repeat the first vertex to close."""
+struct DxfPolyline
+    id::String
+    layer_id::String
+    layer::String
+    points::Vector{NTuple{2,Float64}}
+end
+
+const DxfEntity = Union{DxfLine,DxfPolyline}
+
+function _validate_dxf_geometry(line::DxfLine)
+    all(isfinite, line.start) && all(isfinite, line.stop) && line.start != line.stop ||
+        throw(ArgumentError("DXF line endpoints must be finite and distinct."))
+end
+
+function _validate_dxf_geometry(path::DxfPolyline)
+    points = path.points
+    2 <= length(points) <= 65535 || throw(ArgumentError("Invalid DXF polyline vertex count."))
+    all(point -> all(isfinite, point), points) &&
+        all(i -> points[i] != points[i - 1], 2:length(points)) ||
+        throw(ArgumentError("DXF polyline segments must be finite and nonzero."))
+    if first(points) == last(points)
+        any(point -> point != points[1] && point != points[2], points) ||
+            throw(ArgumentError("Closed DXF polylines need three distinct vertices."))
+    end
+end
+
+function _dxf_geometry(pair, line::DxfLine)
+    pair(100, "AcDbLine")
+    for (index, point) in enumerate((line.start, line.stop))
+        pair(9 + index, point[1])
+        pair(19 + index, point[2])
+        pair(29 + index, 0.0)
+    end
+end
+
+function _dxf_geometry(pair, path::DxfPolyline)
+    closed = first(path.points) == last(path.points)
+    vertices = length(path.points) - Int(closed)
+    pair(100, "AcDbPolyline")
+    pair(90, vertices)
+    pair(70, Int(closed))
+    for index in 1:vertices
+        x, y = path.points[index]
+        pair(10, x)
+        pair(20, y)
+    end
+end
+
 function _dxf_identity(id::String)
     1 <= ncodeunits(id) <= 255 && occursin(r"\A[A-Za-z][A-Za-z0-9_.-]*\z", id) ||
         throw(ArgumentError("DXF identity must be a portable string of at most 255 bytes."))
     return id
 end
 
+write_dxf_lines(lines::AbstractVector{DxfLine}, view::String, revision::String; kwargs...) =
+    write_dxf_entities(lines, view, revision; kwargs...)
+
 """Serialize a bounded ASCII AC1015 drawing with AIMORA XDATA. No filesystem access."""
-function write_dxf_lines(lines::AbstractVector{DxfLine}, view::String, revision::String;
+function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String, revision::String;
     max_bytes::Int = 4 * 1024 * 1024)
     _dxf_identity(view)
     occursin(r"\A[0-9a-f]{64}\z", revision) || throw(ArgumentError("Invalid DXF revision."))
-    0 < length(lines) <= 65535 || throw(ArgumentError("Expected 1 to 65535 DXF lines."))
+    0 < length(entities) <= 65535 || throw(ArgumentError("Expected 1 to 65535 DXF entities."))
     layers = Dict{String,Tuple{String,String}}()
     ids = Set{String}()
     layer_names = Dict{String,String}()
-    for line in lines
-        _dxf_identity(line.id)
-        _dxf_identity(line.layer_id)
-        line.id in ids && throw(ArgumentError("Duplicate DXF entity identity."))
-        push!(ids, line.id)
-        name = line.layer
+    for entity in entities
+        _dxf_identity(entity.id)
+        _dxf_identity(entity.layer_id)
+        entity.id in ids && throw(ArgumentError("Duplicate DXF entity identity."))
+        push!(ids, entity.id)
+        name = entity.layer
         1 <= ncodeunits(name) <= 255 && strip(name) == name &&
             occursin(r"\A[A-Za-z0-9_. -]+\z", name) && uppercase(name) != "DEFPOINTS" ||
             throw(ArgumentError("Unsupported DXF layer name."))
-        entry = (line.layer_id, name)
+        entry = (entity.layer_id, name)
         get!(layers, uppercase(name), entry) == entry &&
-            get!(layer_names, line.layer_id, name) == name ||
+            get!(layer_names, entity.layer_id, name) == name ||
             throw(ArgumentError("Ambiguous DXF layer name or identity."))
-        all(isfinite, line.start) && all(isfinite, line.stop) && line.start != line.stop ||
-            throw(ArgumentError("DXF line endpoints must be finite and distinct."))
+        _validate_dxf_geometry(entity)
     end
 
     io = IOBuffer()
@@ -92,17 +143,12 @@ function write_dxf_lines(lines::AbstractVector{DxfLine}, view::String, revision:
     pair(0, "ENDSEC")
     pair(0, "SECTION")
     pair(2, "ENTITIES")
-    for line in sort(collect(lines); by = item -> item.id)
-        record("LINE", "AcDbEntity")
-        pair(8, line.layer)
-        pair(100, "AcDbLine")
-        for (index, point) in enumerate((line.start, line.stop))
-            pair(9 + index, point[1])
-            pair(19 + index, point[2])
-            pair(29 + index, 0.0)
-        end
+    for entity in sort(collect(entities); by = item -> item.id)
+        record(entity isa DxfLine ? "LINE" : "LWPOLYLINE", "AcDbEntity")
+        pair(8, entity.layer)
+        _dxf_geometry(pair, entity)
         pair(1001, "AIMORA")
-        for value in (line.id, line.layer_id, view, revision)
+        for value in (entity.id, entity.layer_id, view, revision)
             pair(1000, value)
         end
     end

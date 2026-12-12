@@ -20,3 +20,27 @@
         @test_throws ArgumentError write_dxf_lines([invalid], "model.a", revision)
     end
 end
+
+@testset "Editable straight paths retain vertex order and explicit closure" begin
+    revision = repeat("b", 64)
+    line = DxfLine("line.a", "layer.a", "Outline", (2.0, 3.0), (0.0, 1.0))
+    points = [(1.0, 2.0), (5.0, -3.0), (4.0, 0.0)]
+    path = DxfPolyline("path.b", "layer.b", "Survey", points)
+    loop = DxfPolyline("path.a", "layer.a", "Outline", [points; first(points)])
+    entities = DxfEntity[line, path, loop]
+    output = write_dxf_entities(entities, "model.a", revision)
+    @test output == write_dxf_entities(reverse(entities), "model.a", revision)
+    @test write_dxf_entities([line], "model.a", revision) == write_dxf_lines([line], "model.a", revision)
+    @test count("0\r\nLWPOLYLINE\r\n", output) == 2
+    for closed in (0, 1)
+        @test occursin("100\r\nAcDbPolyline\r\n90\r\n3\r\n70\r\n$closed\r\n" *
+            "10\r\n1.0\r\n20\r\n2.0\r\n10\r\n5.0\r\n20\r\n-3.0\r\n" *
+            "10\r\n4.0\r\n20\r\n0.0\r\n1001\r\nAIMORA\r\n", output)
+    end
+    for invalid in (points[1:0], points[1:1], points[[1, 2, 1]], points[[1, 2, 2, 3]],
+        [points; (NaN, 1.0)], [points; (0.0, Inf)], repeat(points, 22000))
+        bad = DxfPolyline(path.id, path.layer_id, path.layer, invalid)
+        @test_throws ArgumentError write_dxf_entities([bad], "model.a", revision)
+    end
+    @test_throws ArgumentError write_dxf_entities(entities, "model.a", revision; max_bytes = 900)
+end
