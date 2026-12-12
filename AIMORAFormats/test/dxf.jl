@@ -44,3 +44,28 @@ end
     end
     @test_throws ArgumentError write_dxf_entities(entities, "model.a", revision; max_bytes = 900)
 end
+
+@testset "Analytic circular and elliptic model geometry" begin
+    revision = repeat("d", 64)
+    layer = ("layer.b", "Outline")
+    center = (8.0, -3.0)
+    circle = DxfCircle("disc.a", layer..., center, 5.0)
+    arc = DxfArc("rim.a", layer..., center, 5.0, 330.0, 45.0)
+    ellipse = DxfEllipse("ring.a", layer..., center, (4.0, 3.0), 0.25)
+    curves = DxfEntity[circle, arc, ellipse]
+    text = write_dxf_entities(curves, "model.a", revision)
+    @test text == write_dxf_entities(reverse(curves), "model.a", revision)
+    @test occursin("100\r\nAcDbArc\r\n50\r\n330.0\r\n51\r\n45.0\r\n", text)
+    @test occursin("100\r\nAcDbEllipse\r\n", text)
+    @test !occursin("POLYLINE", text)
+    for invalid in (DxfCircle(circle.id, layer..., center, 0.0),
+        DxfArc(arc.id, layer..., center, -1.0, 5.0, 30.0),
+        DxfArc(arc.id, layer..., center, 1.0, 0.0, 360.0),
+        DxfArc(arc.id, layer..., center, 1.0, 1.0, 1.0),
+        DxfEllipse(ellipse.id, layer..., center, (1.0, 0.0), 1e-8),
+        DxfEllipse(ellipse.id, layer..., center, (NaN, 0.0), 0.3),
+        DxfEllipse(ellipse.id, layer..., center, (0.0, 0.0), 1.0),
+        DxfEllipse(ellipse.id, layer..., center, (1.0, 0.0), 1.1))
+        @test_throws ArgumentError write_dxf_entities([invalid], "model.a", revision)
+    end
+end

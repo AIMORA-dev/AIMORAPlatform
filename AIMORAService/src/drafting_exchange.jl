@@ -3,6 +3,48 @@
 # Studio drawing coordinates increase down the sheet. DXF model space is Y-up.
 _dxf_point(point) = (parse(Float64, string(point.x)), -parse(Float64, string(point.y)))
 
+# The principal radii are the singular values of the matrix of conjugate
+# radius vectors. The eigenvectors of M*M' are the directions in DXF space.
+function _dxf_ellipse_axes(u, v)
+    scale = maximum(abs, (u..., v...))
+    isfinite(scale) && scale > 0 || throw(ArgumentError("Unresolved ellipse axes."))
+    a, b = u ./ scale
+    c, d = v ./ scale
+    xx, xy, yy = a*a + c*c, a*b + c*d, b*b + d*d
+    squared = (xx + yy + hypot(xx - yy, 2xy)) / 2
+    ratio = abs(a*d - b*c) / squared
+    radius = scale * sqrt(squared)
+    direction = iszero(xy) ? (xx >= yy ? (1.0, 0.0) : (0.0, 1.0)) :
+        reverse(sincos(atan(2xy, xx - yy) / 2))
+    return radius .* direction, min(ratio, 1.0)
+end
+
+function _dxf_curve(entity, identity)
+    formats = AIMORAProject.AIMORAFormats
+    if entity.kind.value == "entity.arc"
+        basis = AIMORAProject.drawing_arc_display_geometry(entity.points...)
+        # Y reversal swaps orientation. DXF always traverses counterclockwise.
+        a, b = basis.clockwise ? (basis.start_angle, basis.finish_angle) :
+            (basis.finish_angle, basis.start_angle)
+        degrees(angle) = mod(-rad2deg(angle), 360.0)
+        return formats.DxfArc(identity..., (basis.center_x, -basis.center_y),
+            basis.radius, degrees(a), degrees(b))
+    end
+    first_point, second_point = _dxf_point(entity.points[1]), _dxf_point(entity.points[2])
+    if entity.kind.value == "entity.circle"
+        return formats.DxfCircle(identity..., first_point, hypot((second_point .- first_point)...))
+    end
+    if length(entity.points) == 2
+        center = first_point ./ 2 .+ second_point ./ 2
+        rx, ry = second_point .- center
+        major, ratio = _dxf_ellipse_axes((rx, 0.0), (0.0, ry))
+    else
+        center = first_point
+        major, ratio = _dxf_ellipse_axes(second_point .- center, _dxf_point(entity.points[3]) .- center)
+    end
+    return formats.DxfEllipse(identity..., center, major, ratio)
+end
+
 function _describe_dxf(session::DraftingSession, parameters, revision)
     project = session.revision.project
     view = AIMORAProject.drawing_record(project.drawings, session.view)
@@ -26,7 +68,10 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         layer = layers[entity.layer]
         is_line = entity.kind.value == "entity.line" && length(entity.points) == 2
         is_path = entity.kind.value == "entity.polyline" && 2 <= length(entity.points) <= 65535
-        if !(is_line || is_path) ||
+        is_curve = (entity.kind.value == "entity.circle" && length(entity.points) == 2) ||
+            (entity.kind.value == "entity.arc" && length(entity.points) == 3) ||
+            (entity.kind.value == "entity.ellipse" && length(entity.points) in (2, 3))
+        if !(is_line || is_path || is_curve) ||
             !isnothing(entity.style) || !isnothing(entity.block_definition) ||
             !layer.visible || !layer.printable
             push!(rejected, entity.identity.id.value)
@@ -36,6 +81,13 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         if is_line
             push!(entities, formats.DxfLine(identity...,
                 _dxf_point(entity.points[1]), _dxf_point(entity.points[2])))
+        elseif is_curve
+            try
+                push!(entities, _dxf_curve(entity, identity))
+            catch err
+                err isa Union{ArgumentError,AIMORAProject.SemanticValidationError} || rethrow()
+                push!(rejected, entity.identity.id.value)
+            end
         else
             points = [_dxf_point(point) for point in entity.points]
             if (first(points) == last(points)) != (first(entity.points) == last(entity.points))
@@ -62,8 +114,10 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         end
     end
     lines = count(entity -> entity isa formats.DxfLine, entities)
+    paths = count(entity -> entity isa formats.DxfPolyline, entities)
     result = Dict{String,Any}("revision" => revision, "view" => session.view.value,
-        "line_count" => lines, "polyline_count" => length(entities) - lines,
+        "line_count" => lines, "polyline_count" => paths,
+        "curve_count" => length(entities) - lines - paths,
         "unsupported" => sort!(rejected))
     if isempty(rejected) && !isempty(entities)
         result["dxf"] = try

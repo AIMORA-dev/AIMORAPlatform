@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-export DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
+export DxfCircle, DxfArc, DxfEllipse, DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
 
 """An independent model-space line. Coordinates are Cartesian millimetres."""
 struct DxfLine
@@ -18,7 +18,85 @@ struct DxfPolyline
     points::Vector{NTuple{2,Float64}}
 end
 
-const DxfEntity = Union{DxfLine,DxfPolyline}
+"""A Cartesian model-space circle, in millimetres."""
+struct DxfCircle
+    id::String
+    layer_id::String
+    layer::String
+    center::NTuple{2,Float64}
+    radius::Float64
+end
+
+"""A counterclockwise circular arc in millimetres with angles in degrees."""
+struct DxfArc
+    id::String
+    layer_id::String
+    layer::String
+    center::NTuple{2,Float64}
+    radius::Float64
+    start_deg::Float64
+    stop_deg::Float64
+end
+
+"""A complete ellipse with a relative major radius vector and minor/major ratio."""
+struct DxfEllipse
+    id::String
+    layer_id::String
+    layer::String
+    center::NTuple{2,Float64}
+    major::NTuple{2,Float64}
+    ratio::Float64
+end
+
+const DxfEntity = Union{DxfLine,DxfPolyline,DxfCircle,DxfArc,DxfEllipse}
+
+_dxf_kind(::DxfLine) = "LINE"
+_dxf_kind(::DxfPolyline) = "LWPOLYLINE"
+_dxf_kind(::DxfArc) = "ARC"
+_dxf_kind(::DxfCircle) = "CIRCLE"
+_dxf_kind(::DxfEllipse) = "ELLIPSE"
+
+function _validate_dxf_extent(center, radius)
+    isfinite(radius) && radius > 0 && all(value -> isfinite(abs(value) + radius), center) ||
+        throw(ArgumentError("DXF curve needs a finite extent and positive radius."))
+end
+
+function _validate_dxf_geometry(curve::Union{DxfCircle,DxfArc})
+    _validate_dxf_extent(curve.center, curve.radius)
+    if curve isa DxfArc
+        0 <= curve.start_deg < 360 && 0 <= curve.stop_deg < 360 &&
+            curve.start_deg != curve.stop_deg ||
+            throw(ArgumentError("DXF arc requires distinct angles in [0, 360) degrees."))
+    end
+end
+
+function _validate_dxf_geometry(curve::DxfEllipse)
+    _validate_dxf_extent(curve.center, hypot(curve.major...))
+    1e-6 <= curve.ratio <= 1 ||
+        throw(ArgumentError("DXF ellipse axis ratio must be between 0.000001 and 1."))
+end
+
+function _dxf_geometry(pair, curve::Union{DxfCircle,DxfArc,DxfEllipse})
+    pair(100, curve isa DxfEllipse ? "AcDbEllipse" : "AcDbCircle")
+    pair(10, curve.center[1])
+    pair(20, curve.center[2])
+    pair(30, 0.0)
+    if curve isa DxfEllipse
+        pair(11, curve.major[1])
+        pair(21, curve.major[2])
+        pair(31, 0.0)
+        pair(40, curve.ratio)
+        pair(41, 0.0)
+        pair(42, 2pi)
+    else
+        pair(40, curve.radius)
+        if curve isa DxfArc
+            pair(100, "AcDbArc")
+            pair(50, curve.start_deg)
+            pair(51, curve.stop_deg)
+        end
+    end
+end
 
 function _validate_dxf_geometry(line::DxfLine)
     all(isfinite, line.start) && all(isfinite, line.stop) && line.start != line.stop ||
@@ -144,7 +222,7 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
     pair(0, "SECTION")
     pair(2, "ENTITIES")
     for entity in sort(collect(entities); by = item -> item.id)
-        record(entity isa DxfLine ? "LINE" : "LWPOLYLINE", "AcDbEntity")
+        record(_dxf_kind(entity), "AcDbEntity")
         pair(8, entity.layer)
         _dxf_geometry(pair, entity)
         pair(1001, "AIMORA")

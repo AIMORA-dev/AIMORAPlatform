@@ -29,6 +29,18 @@ function sheet_actions(state, project_id, opened)
     return edit, switch, create, sheets, save, describe, revision
 end
 
+@testset "Affine ellipse to principal radii" begin
+    for (u,v) in (((3.0, 0.0), (0.0, 7.0)), ((4.0, -3.0), (3.0, 4.0)),
+        ((1.0, 3.0), (2.0, -4.0)), ((-2.0, -1.0), (-3.0, -4.0)))
+        (x, y), ratio = AIMORAService._dxf_ellipse_axes(u,v)
+        @test 0 < ratio <= 1
+        for t in range(0.0, 2pi; length = 17)
+            px, py = u .* cos(t) .+ v .* sin(t)
+            @test (px*x + py*y)^2 + ((py*x - px*y) / ratio)^2 ≈ (x*x + y*y)^2
+        end
+    end
+end
+
 @testset "model DXF is a read-only revision-bound drawing export" begin
     mktempdir() do root
         configuration = ServiceConfiguration(endpoint = joinpath(root, "export.sock"),
@@ -73,10 +85,24 @@ end
         @test occursin("90\r\n3\r\n70\r\n1\r\n10\r\n0.0\r\n20\r\n-4.0\r\n", paths["dxf"])
         @test exchange() == paths
         circle = edit("draw.circle", String[], [[0.0, 0.0], [4.0, 0.0]])
+        arc = edit("draw.arc", String[], [[-4.0, 0.0], [0.0, -4.0], [4.0, 0.0]])
+        other_arc = edit("draw.arc", String[], [[-4.0, 0.0], [0.0, 4.0], [4.0, 0.0]])
+        ellipse = edit("draw.ellipse", String[], [[6.0, 18.0], [14.0, 22.0]])
+        curves = exchange()
+        @test curves["curve_count"] == 4
+        @test curves["polyline_count"] == 2
+        for item in (circle, arc, other_arc, ellipse)
+            @test occursin(only(item["changed_owner_ids"]), curves["dxf"])
+        end
+        @test count("0\r\nARC\r\n", curves["dxf"]) == 2
+        @test occursin("0\r\nELLIPSE\r\n", curves["dxf"])
+        @test occursin("0\r\nCIRCLE\r\n", curves["dxf"])
+        label = edit("draw.text", String[], [[3.0, 4.0]]; attributes = Dict("text" => "Feeder A"))
         mixed = exchange()
-        @test mixed["unsupported"] == circle["changed_owner_ids"]
+        @test mixed["unsupported"] == label["changed_owner_ids"]
         @test mixed["line_count"] == 1
         @test mixed["polyline_count"] == 2
+        @test mixed["curve_count"] == 4
         @test !haskey(mixed, "dxf")
         edit("edit.undo")
         @test exchange()["line_count"] == 1
