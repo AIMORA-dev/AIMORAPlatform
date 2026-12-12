@@ -109,6 +109,7 @@ const _SEMANTIC_EDIT_OPERATIONS = Set([
     "view.switch",
     "sheet.create",
     "sheet.reorder",
+    "viewport.create",
     "draw.line",
     "draw.polyline",
     "draw.rectangle",

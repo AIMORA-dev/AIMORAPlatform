@@ -38,6 +38,10 @@ using Test
             Dict("project_id" => project_id, "base_revision" => revision[])).result
 
         @test opened["can_edit_sheets"]
+        sizes = opened["drawing_sheet_sizes"]
+        @test [(size["name"], size["width"], size["height"]) for size in sizes] ==
+            [("A0", "841", "1189"), ("A1", "594", "841"), ("A2", "420", "594"),
+             ("A3", "297", "420"), ("A4", "210", "297")]
         @test isempty(sheets(opened))
         plan = only(sheets(create("Plan", "420", "297")))
         detail = last(sheets(create("Detail", "210", "297")))
@@ -86,6 +90,43 @@ using Test
         final = open_project(path).value.project
         @test project_physics_hash(final) == project_physics_hash(initial)
         @test Set(entity.container.value for entity in final.drawings.entities) == Set([plan["id"], detail["id"]])
+
+        switch(model_id)
+        line = edit("draw.line", String[], [[-40.0, 0.0], [45.0, 0.0]])
+        model_items = line["drawing_scene"]["items"]
+        layer = only(line["drawing_layers"])["id"]
+        extra_layer = only(edit("layer.create"; attributes = Dict("name" => "Guides"))["changed_owner_ids"])
+        full_model = edit("draw.line", String[], [[0.0, -30.0], [0.0, 30.0]];
+            attributes = Dict("layer_id" => extra_layer))["drawing_scene"]["items"]
+        @test length(full_model) == length(model_items) + 1
+        paper = switch(plan["id"])["drawing_scene"]
+        @test paper["paper"]["width"] == 420
+        @test isempty(paper["paper"]["viewports"])
+        viewport(; margin = "10", scale = "0.5", source = model_id) =
+            edit("viewport.create", [layer]; attributes = Dict("model" => source,
+                "margin" => margin, "scale" => scale, "rotation" => "90",
+                "offset_x" => "5", "offset_y" => "-3.5"))
+        prior = describe()
+        @test_throws ServiceError viewport(scale = "0")
+        @test_throws ServiceError viewport(margin = "150")
+        @test_throws ServiceError viewport(source = detail["id"])
+        @test describe() == prior
+        added = viewport()["drawing_scene"]
+        @test added["items"] == paper["items"]
+        frame = only(added["paper"]["viewports"])
+        @test frame["origin"] == [215, 145]
+        @test frame["clip"] == [10, 10, 400, 277]
+        @test frame["rotation"] == 90 && frame["scale"] == 0.5
+        @test frame["model"]["items"] == model_items
+        @test_throws ServiceError viewport()
+        @test edit("edit.undo")["drawing_scene"] == paper
+        @test edit("edit.redo")["drawing_scene"] == added
+        @test save()["saved"]
+        restored = open_project(path).value.project
+        @test project_physics_hash(restored) == project_physics_hash(initial)
+        @test only(restored.drawings.viewports).identity.id.value == frame["id"]
+        @test AIMORAService._drafting_scene(restored, ProjectId(plan["id"]), configuration.limits) == added
+        @test switch(model_id)["drawing_scene"]["items"] == full_model
     end
 end
 end

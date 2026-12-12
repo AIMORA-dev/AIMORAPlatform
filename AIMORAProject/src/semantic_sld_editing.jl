@@ -457,6 +457,32 @@ function plan_projection_edit(project::CanonicalProject, action::ProjectId,
         projection.semantic_projection, projection.layer,
         translate_drawing_coordinate(projection.position, delta), projection.rotation_degrees,
         projection.scale, projection.provenance; terminal_bindings = collect(projection.terminal_bindings))
+    return _plan_attached_projection(project, action, projection, replacement, terminal_offsets)
+end
+
+"""Rotate equipment about a drawing pivot using the registered anchors for its new orientation."""
+function plan_projection_rotation(project::CanonicalProject, action::ProjectId,
+    projection::DrawingProjection, pivot::DrawingCoordinate, degrees::ExactDecimal, resolve_offsets)
+    angle = exact_rational(degrees)
+    isone(angle.denominator) && iszero(mod(angle.numerator, 90)) ||
+        _semantic_fail(:unsupported_projection_rotation, "Equipment requires a registered quarter-turn rotation.")
+    turns = Int(mod(angle.numerator, 360)) ÷ 90
+    iszero(turns) && _semantic_fail(:noop_projection_edit, "Rotation angle has no effect.")
+    position = projection.position
+    for _ in 1:turns
+        position = _quarter_rotated_drafting_point(position, pivot)
+    end
+    current = exact_rational(projection.rotation_degrees)
+    isone(current.denominator) || _semantic_fail(:unsupported_projection_rotation,
+        "The current equipment orientation is not a registered quarter turn.")
+    rotation = parse_exact_decimal(string(mod(current.numerator + 90 * turns, 360)))
+    replacement = DrawingProjection(projection.identity, projection.view,
+        projection.semantic_projection, projection.layer, position, rotation,
+        projection.scale, projection.provenance; terminal_bindings = collect(projection.terminal_bindings))
+    return _plan_attached_projection(project, action, projection, replacement, resolve_offsets(project, replacement))
+end
+
+function _plan_attached_projection(project, action, projection, replacement, terminal_offsets)
     isempty(projection.terminal_bindings) && return plan_projection_edit(project, action, replacement)
     connections = _projection_terminal_connections(project, projection)
     other_terminals = Set(binding.terminal

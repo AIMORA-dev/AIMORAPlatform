@@ -17,6 +17,6 @@ stroke_width="1"
 fill="none"
 text_role="symbol"
 [states.normal.detail]
-primitives=[{type="polygon",points=[["-8","-7"],["8","-7"],["8","7"],["-8","7"]],style="primary"},{type="line",from=["-7","-6"],to=["7","6"],style="primary"},{type="arc",center=["-4","1"],radius="2",start=180,sweep=180,style="primary"},{type="line",from=["2","2"],to=["6","2"],style="primary"},{type="line",from=["2","-2"],to=["6","-2"],style="primary"}]
+primitives=[{type="polygon",points=[["-8","-7"],["8","-7"],["8","7"],["-8","7"]],style="primary"},{type="line",from=["-7","-6"],to=["7","6"],style="primary"},{type="arc",center=["-4","1"],radius="2",start=180,sweep=180,style="primary"},{type="line",from=["2","2"],to=["6","2"],style="primary"},{type="line",from=["2","-2"],to=["6","-2"],style="primary"},{type="line",from=["-10","0"],to=["-8","0"],style="primary"},{type="line",from=["8","0"],to=["10","0"],style="primary"}]
 [states.normal.compact]
-primitives=[{type="polygon",points=[["-7","-6"],["7","-6"],["7","6"],[-7,"6"]],style="primary"},{type="line",from=["-6","-5"],to=["6","5"],style="primary"}]
+primitives=[{type="polygon",points=[["-7","-6"],["7","-6"],["7","6"],[-7,"6"]],style="primary"},{type="line",from=["-6","-5"],to=["6","5"],style="primary"},{type="line",from=["-10","0"],to=["-7","0"],style="primary"},{type="line",from=["7","0"],to=["10","0"],style="primary"}]

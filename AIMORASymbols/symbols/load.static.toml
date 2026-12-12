@@ -19,4 +19,4 @@ text_role="symbol"
 [states.normal.detail]
 primitives=[{type="line",from=["0","10"],to=["0","6"],style="primary"},{type="polygon",points=[["-6","6"],["6","6"],["3","-8"],["-3","-8"]],style="primary"}]
 [states.normal.compact]
-primitives=[{type="polygon",points=[["-5","5"],["5","5"],["0","-7"]],style="primary"}]
+primitives=[{type="polygon",points=[["-5","5"],["5","5"],["0","-7"]],style="primary"},{type="line",from=["0","10"],to=["0","5"],style="primary"}]

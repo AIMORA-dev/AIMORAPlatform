@@ -39,6 +39,28 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     get(identity, "asset_ids", [asset_id]) == [asset_id] || throw(ServiceError(
         "INSPECTOR_SCHEMA_UNAVAILABLE", "Choose one registered equipment asset to inspect."))
     projection_id = identity["projection_id"]
+    route_index = findfirst(route -> route.identity.id.value == projection_id &&
+        route.view == session.view && !isnothing(route.semantic_connection), project.drawings.routes)
+    if !isnothing(route_index)
+        route = project.drawings.routes[route_index]
+        connected = [connection for connection in project.graphs.physical_connections
+            if connection.node.value == asset_id]
+        any(connection -> connection.identity.id == route.semantic_connection, connected) ||
+            throw(ServiceError("INSPECTOR_SCHEMA_UNAVAILABLE", "The selected wire is not on this node."))
+        terminals = Set(connection.port for connection in connected)
+        names = Dict(asset.identity.id => AIMORAProject._circuit_device_name(project, asset)
+            for asset in project.asset_library.assets if !isnothing(asset.catalog))
+        pins = sort!([get(names, port.owner, port.owner.value) * " · " * port.identity.id.value
+            for port in project.graphs.ports if port.identity.id in terminals])
+        fields = Dict(
+            "general" => [("connection.node", "Electrical node", asset_id),
+                ("connection.pins", "Connected terminals", join(pins, ", "))],
+            "connections_terminals" => [("connection.terminal_" * string(index), "Terminal " * string(index), pin)
+                for (index, pin) in enumerate(pins)],
+            "drawing_view" => [("drawing.route", "Selected route", projection_id),
+                ("drawing.view", "Drawing view", session.view.value)])
+        return _drafting_inspection_sections(session, identity, "electrical.connection", fields, Set{String}())
+    end
     projection_index = findfirst(projection -> projection.identity.id.value == projection_id &&
         projection.view == session.view, project.drawings.projections)
     if isnothing(projection_index) || !any(record ->
@@ -100,6 +122,11 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         "provenance_audit" => [("asset.provenance", "Source", asset.provenance.citation)],
     )
     isempty(ratings) || (fields["ratings"] = ratings)
+    return _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings)
+end
+
+function _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings)
+    asset_id, projection_id = identity["asset_id"], identity["projection_id"]
     sections = _DraftingInspection.InspectionSection[]
     values = Dict{String,String}()
     for section in _DraftingInspection.INSPECTION_SECTION_IDS

@@ -207,6 +207,18 @@ end
     @test length(first_result.plan.boundaries) == 1
     @test length(first_result.plan.pages) >= 2
     @test length(first_result.project.drawings.sheets) == length(first_result.plan.pages)
+    for page in first_result.plan.pages
+        viewport = drawing_record(first_result.project.drawings,
+            AIMORALayout._page_id(request, page.index, "viewport"))
+        sheet = drawing_record(first_result.project.drawings, viewport.sheet)
+        corner, width, height = drawing_viewport_frame(sheet, viewport)
+        @test corner == coordinate(10, 10)
+        @test width == height == ExactDecimal(60, 0)
+        @test exact_rational(viewport.origin.x) + exact_rational(page.lower_left.x) ==
+            exact_rational(corner.x)
+        @test exact_rational(viewport.origin.y) + exact_rational(page.lower_left.y) ==
+            exact_rational(corner.y)
+    end
     sheet_order = reverse(collect(only(first_result.project.drawings.documents).sheets))
     reorder = plan_drawing_sheet_reorder(first_result.project, ProjectId("action.reorder_sheets"),
         view, sheet_order)

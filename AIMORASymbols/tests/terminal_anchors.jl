@@ -22,3 +22,38 @@
     end
 end
 println("REGISTERED_SYMBOL_TERMINAL_ANCHORS_VERIFIED")
+
+@testset "Visible leads meet registered pins at every selectable orientation" begin
+    library = load_library(SYMBOL_ROOT)
+    for symbol in values(library.symbols), ((state, level), variant) in symbol.variants
+        @testset "$(symbol.id) $state $level" begin
+            ends = SymbolPoint[]
+            for primitive in variant.primitives
+                if primitive isa LinePrimitive
+                    push!(ends, primitive.first, primitive.last)
+                elseif primitive isa PolylinePrimitive
+                    push!(ends, first(primitive.points), last(primitive.points))
+                elseif primitive isa CirclePrimitive && symbol.id in ("power.terminal", "power.junction")
+                    # These two ports are marked at the center of the connection glyph.
+                    push!(ends, primitive.center)
+                end
+            end
+            transform = variant.transform
+            for rotation in symbol.rotations
+                function projected(point)
+                    x, y = AIMORASymbols._quarter_turn_coordinates(
+                        point.x.value * transform.scale_x.value, point.y.value * transform.scale_y.value,
+                        transform.rotation_degrees)
+                    return AIMORASymbols._quarter_turn_coordinates(x + transform.translation.x.value,
+                        y + transform.translation.y.value, rotation)
+                end
+                positions = Set(projected.(ends))
+                for port in symbol.ports
+                    anchor = symbol_terminal_anchor(symbol, port.id; rotation_degrees = rotation,
+                        state, level_of_detail = level)
+                    @test (anchor.position.x.value, anchor.position.y.value) in positions
+                end
+            end
+        end
+    end
+end

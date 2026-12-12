@@ -239,7 +239,17 @@ function _drawing_symbol_geometry(symbol, state, level_of_detail, geometry_key)
         variant
 end
 
-function _drafting_scene(project, view_id, limits)
+function _drafting_equipment_caption(name, asset; electrical_only = false)
+    values = [_drafting_engineering_value(property.value.quantity)
+        for property in asset.common
+        if property.value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} &&
+            (!electrical_only || startswith(string(property.path), "electrical."))]
+    isempty(values) && return name
+    return isempty(name) ? join(values, ", ") : name * " · " * join(values, ", ")
+end
+
+function _drafting_scene(project, view_id, limits; layer_filter = nothing,
+    point_count = Ref(0), port_count = Ref(0))
     items = Any[]
     styles = Dict(style.identity.id => style for style in project.drawings.styles)
     unsupported = String[]
@@ -254,13 +264,13 @@ function _drafting_scene(project, view_id, limits)
         any(spec -> asset.asset_type == _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS)),
         project.asset_library.assets)
     connection_counts = Dict{AIMORAProject.ProjectId,Int}()
+    wired_ports = Set(connection.port for connection in project.graphs.physical_connections)
+    route_nodes = Dict(connection.identity.id => connection.node for connection in project.graphs.physical_connections)
     for connection in project.graphs.physical_connections
         connection_counts[connection.node] = get(connection_counts, connection.node, 0) + 1
     end
     physical_ports = Set(port.identity.id for port in project.graphs.ports
         if port.domain.family == AIMORAProject.PhysicalGraph)
-    port_count = 0
-    point_count = 0
     item_ids = Set{String}()
     function display_point(point)
         values = [parse(Float64, string(point.x)), parse(Float64, string(point.y))]
@@ -271,9 +281,9 @@ function _drafting_scene(project, view_id, limits)
         ellipse_bounds = nothing,
         owner_id = record.identity.id.value, presentation_id = record.identity.id.value,
         member_id = nothing)
-        point_count += (isnothing(rendered_points) ? length(points) : length(rendered_points)) +
+        point_count[] += (isnothing(rendered_points) ? length(points) : length(rendered_points)) +
             (isnothing(ellipse_bounds) ? 0 : length(ellipse_bounds))
-        point_count <= limits.max_semantic_points ||
+        point_count[] <= limits.max_semantic_points ||
             throw(ServiceError("RESOURCE_TOO_LARGE", "The drawing display point budget was exceeded."))
         id = string(parse(UInt64, bytes2hex(sha256(presentation_id))[1:16]; base = 16))
         id != "0" && !(id in item_ids) ||
@@ -285,8 +295,8 @@ function _drafting_scene(project, view_id, limits)
         if record isa AIMORAProject.DrawingEntity &&
             record.kind == AIMORAProject.ProjectId("entity.arc") &&
             record.container == view_id && isnothing(member_id)
-            point_count += 4
-            point_count <= limits.max_semantic_points || throw(ServiceError(
+            point_count[] += 4
+            point_count[] <= limits.max_semantic_points || throw(ServiceError(
                 "RESOURCE_TOO_LARGE", "Arc metadata exceeds the drawing display point budget."))
             geometry = AIMORAProject.drawing_arc_display_geometry(record.points...)
             sweep = mod(geometry.finish_angle - geometry.start_angle, 2pi)
@@ -563,6 +573,7 @@ function _drafting_scene(project, view_id, limits)
             owner_id, presentation_id = presentation_id * ".arrow2")
     end
     visible_layers = Set(layer.identity.id for layer in project.drawings.layers if layer.visible)
+    isnothing(layer_filter) || intersect!(visible_layers, layer_filter)
     function render_entity(entity; owner_id = entity.identity.id.value,
         presentation_id = entity.identity.id.value, member_id = nothing)
         entity.layer in visible_layers || return
@@ -619,10 +630,15 @@ function _drafting_scene(project, view_id, limits)
     for route in project.drawings.routes
         route.view == view_id && route.layer in visible_layers || continue
         add_item(route, "polyline", route.points)
+        node_id = get(route_nodes, route.semantic_connection, nothing)
+        isnothing(node_id) || (items[end]["electrical_node"] = node_id.value)
     end
     for label in project.drawings.labels
         label.view == view_id && label.layer in visible_layers || continue
-        add_item(label, "text", [label.anchor]; text = label.text)
+        asset = isnothing(label.bound_owner) ? nothing : get(semantic_assets, label.bound_owner, nothing)
+        text = !isnothing(asset) && label.bound_field == "electrical_values" ?
+            _drafting_equipment_caption(label.text, asset; electrical_only = true) : label.text
+        add_item(label, "text", [label.anchor]; text)
     end
     for projection in project.drawings.projections
         projection.view == view_id && projection.layer in visible_layers || continue
@@ -674,24 +690,27 @@ function _drafting_scene(project, view_id, limits)
         if any(binding -> binding.terminal in physical_ports, projection.terminal_bindings) &&
             isone(rotation.denominator) && mod(rotation.numerator, 360) in symbol.rotations
             offsets = _drafting_symbol_terminal_offsets(projection, symbol)
+            equipment = get(semantic_assets, owner_id, nothing)
+            device = isnothing(equipment) ? owner_id.value : AIMORAProject._circuit_device_name(project, equipment)
             ports = [Dict("id" => binding.terminal.value,
+                    "label" => device * " · " * binding.visual_port,
+                    "open" => !(binding.terminal in wired_ports),
                     "point" => display_point(_drafting_terminal_anchor(projection, offsets[binding.terminal])))
                 for binding in projection.terminal_bindings if binding.terminal in physical_ports]
-            port_count += length(ports)
-            port_count <= min(limits.max_semantic_points, 100_000) || throw(ServiceError(
+            port_count[] += length(ports)
+            port_count[] <= min(limits.max_semantic_points, 100_000) || throw(ServiceError(
                 "RESOURCE_TOO_LARGE", "The electrical terminal display budget was exceeded."))
             instance["electrical_ports"] = ports
         elseif haskey(semantic_nodes, owner_id)
-            instance["electrical_ports"] = [Dict("id" => owner_id.value,
+            instance["electrical_ports"] = [Dict("id" => owner_id.value, "label" => "Junction",
+                "branch" => get(connection_counts, owner_id, 0) > 2,
                 "point" => display_point(projection.position))]
         end
         asset = get(semantic_assets, owner_id, nothing)
         if !isnothing(asset) && !isnothing(asset.catalog) &&
             any(spec -> asset.asset_type == _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS))
             designator = AIMORAProject._circuit_device_name(project, asset)
-            quantities = [_drafting_engineering_value(property.value.quantity)
-                for property in asset.common if property.value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity}]
-            caption = isempty(quantities) ? designator : designator * " · " * join(quantities, ", ")
+            caption = _drafting_equipment_caption(designator, asset)
             x, y = display_point(projection.position)
             offset = symbol.id in ("passive.resistor", "passive.inductor", "network.cable") ? (-18, 19) : (14, 4)
             label_id = AIMORAProject.ProjectId(projection.identity.id.value * ".value_label")
@@ -709,8 +728,37 @@ function _drafting_scene(project, view_id, limits)
     length(items) + length(unsupported) + length(symbol_instances) <= limits.max_semantic_ids ||
         throw(ServiceError("RESOURCE_TOO_LARGE", "The semantic symbol display item budget was exceeded."))
     sort!(items; by = item -> item["owner_id"])
-    return Dict("items" => items, "unsupported_owner_ids" => sort!(unsupported),
+    scene = Dict{String,Any}("items" => items, "unsupported_owner_ids" => sort!(unsupported),
         "symbol_geometries" => symbol_geometries, "symbol_instances" => symbol_instances)
+    sheet_index = findfirst(sheet -> sheet.view == view_id, project.drawings.sheets)
+    isnothing(sheet_index) && return scene
+    sheet = project.drawings.sheets[sheet_index]
+    windows = Any[]
+    function display_number(value)
+        number = parse(Float64, string(value))
+        isfinite(number) || throw(ServiceError("RESOURCE_TOO_LARGE", "Sheet geometry exceeds display range."))
+        return number
+    end
+    total = length(items) + length(unsupported) + length(symbol_instances)
+    for window in project.drawings.viewports
+        window.sheet == sheet.identity.id || continue
+        corner, width, height = AIMORAProject.drawing_viewport_frame(sheet, window)
+        model = _drafting_scene(project, window.view, limits; layer_filter = window.visible_layers,
+            point_count, port_count)
+        total += 1 + length(model["items"]) + length(model["symbol_instances"]) +
+            length(model["unsupported_owner_ids"])
+        total <= limits.max_semantic_ids || throw(ServiceError("RESOURCE_TOO_LARGE",
+            "The paper and viewport display item budget was exceeded."))
+        push!(windows, Dict("id" => window.identity.id.value, "origin" => display_point(window.origin),
+            "clip" => [display_point(corner); display_number(width); display_number(height)],
+            "scale" => display_number(window.scale), "rotation" => display_number(window.rotation_degrees),
+            "model" => model))
+    end
+    scene["paper"] = Dict("item_id" => string(parse(UInt64,
+        bytes2hex(sha256(sheet.identity.id.value))[1:16]; base = 16)),
+        "width" => display_number(sheet.width), "height" => display_number(sheet.height),
+        "viewports" => windows)
+    return scene
 end
 
 function _drafting_layer_descriptions(project, view_id, limits)
@@ -776,6 +824,9 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
         "drawing_links" => _drafting_link_descriptions(project, view_id, session.limits),
         "drawing_views" => _drafting_views(project, view_id, session.limits),
         "can_edit_sheets" => session.inline_updates,
+        "drawing_sheet_sizes" => session.inline_updates ?
+            [Dict("name" => size.name, "width" => string(size.width), "height" => string(size.height))
+                for size in AIMORAProject.drawing_sheet_sizes()] : Dict{String,String}[],
         "revision" => drafting_revision(session),
         "modified" => session.revision.resolved_hash != session.saved_resolved_hash,
         "drawing_view_id" => view_id.value,
@@ -797,7 +848,7 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
     push!(description["edit_operations"], "view.switch")
-    session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder"])
+    session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "viewport.create"])
     if session.inline_updates &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
         push!(description["edit_operations"], "conductor.connect")
@@ -1065,10 +1116,19 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
-    if operation in ("sheet.create", "sheet.reorder")
+    if operation in ("sheet.create", "sheet.reorder", "viewport.create")
         session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
             "Sheet editing requires a compact project."))
         isempty(points) || throw(ServiceError("INVALID_REQUEST", "Sheet edits do not accept drawing points."))
+        if operation == "viewport.create"
+            attributes = request["attributes"]
+            model = AIMORAProject.ProjectId(_required_string(attributes, "model"; maximum_bytes = 1024))
+            margin, scale, rotation, x, y = map(("margin", "scale", "rotation", "offset_x", "offset_y")) do key
+                AIMORAProject.parse_exact_decimal(_required_string(attributes, key; maximum_bytes = 64))
+            end
+            return AIMORAProject.plan_drawing_viewport_creation(project, action, session.view,
+                model, margin, scale, rotation, AIMORAProject.DrawingCoordinate(x, y), selection)
+        end
         if operation == "sheet.reorder"
             return AIMORAProject.plan_drawing_sheet_reorder(project, action, session.view, selection)
         end
@@ -1095,7 +1155,7 @@ function _drafting_plan(session::DraftingSession, request)
     end
     merge_adjacent = get(request["attributes"], "merge_adjacent_vertices", false)
     merge_adjacent isa Bool || throw(ServiceError("INVALID_REQUEST", "Vertex merging must be a boolean."))
-    if operation == "modify.move" && length(selection) == 1 &&
+    if operation in ("modify.move", "modify.rotate", "modify.rotate_quarter") && length(selection) == 1 &&
         !any(key -> haskey(request["attributes"], key),
             ("endpoint_index", "path_vertex_index", "path_segment_index",
              "path_vertex_remove_index", "path_segment_move_index", "ellipse_axis_index", "arc_point_index"))
@@ -1108,9 +1168,19 @@ function _drafting_plan(session::DraftingSession, request)
         if !isempty(projections)
             length(projections) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
                 "Choose one explicit projection; this asset has multiple representations in the active view."))
+            projection = only(projections)
+            if operation != "modify.move"
+                length(points) == 1 || throw(ServiceError("INVALID_REQUEST",
+                    "Equipment rotation requires one pivot point."))
+                isempty(projection.terminal_bindings) && throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+                    "Choose equipment with registered terminals to rotate."))
+                degrees = AIMORAProject.parse_exact_decimal(operation == "modify.rotate_quarter" ? "90" :
+                    _required_string(request["attributes"], "angle_degrees"; maximum_bytes = 4096))
+                return AIMORAProject.plan_projection_rotation(project, action, projection,
+                    only(points), degrees, _drafting_projection_terminal_offsets)
+            end
             length(points) == 2 || throw(ServiceError("INVALID_REQUEST",
                 "Projection movement requires an origin and destination."))
-            projection = only(projections)
             terminal_offsets = _drafting_projection_terminal_offsets(project, projection)
             return AIMORAProject.plan_projection_edit(project, action, projection,
                 points[1], points[2]; terminal_offsets)
@@ -1877,7 +1947,7 @@ function _commit_drafting!(session::DraftingSession, request)
         end
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
         operation = request["operation"]
-        history_kind = if operation in ("sheet.create", "sheet.reorder")
+        history_kind = if operation in ("sheet.create", "sheet.reorder", "viewport.create")
             :sheet
         elseif haskey(_DRAFTING_LAYOUT_MODES, operation)
             :layout

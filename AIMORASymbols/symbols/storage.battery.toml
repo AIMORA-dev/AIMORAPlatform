@@ -19,4 +19,4 @@ text_role="symbol"
 [states.normal.detail]
 primitives=[{type="line",from=["0","10"],to=["0","4"],style="primary"},{type="line",from=["-6","4"],to=["6","4"],style="primary"},{type="line",from=["-4","-1"],to=["4","-1"],style="primary"},{type="line",from=["0","-1"],to=["0","-10"],style="primary"}]
 [states.normal.compact]
-primitives=[{type="line",from=["-5","3"],to=["5","3"],style="primary"},{type="line",from=["-3","-2"],to=["3","-2"],style="primary"}]
+primitives=[{type="line",from=["-5","3"],to=["5","3"],style="primary"},{type="line",from=["-3","-2"],to=["3","-2"],style="primary"},{type="line",from=["0","10"],to=["0","3"],style="primary"},{type="line",from=["0","-2"],to=["0","-10"],style="primary"}]

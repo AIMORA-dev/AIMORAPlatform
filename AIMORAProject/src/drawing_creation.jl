@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 export new_drawing_project
 export plan_drawing_sheet_creation, plan_drawing_sheet_reorder
+export drawing_sheet_sizes
+
+"""ISO A-series sheet dimensions in millimetres, in portrait orientation."""
+drawing_sheet_sizes() = (
+    (name = "A0", width = 841, height = 1189),
+    (name = "A1", width = 594, height = 841),
+    (name = "A2", width = 420, height = 594),
+    (name = "A3", width = 297, height = 420),
+    (name = "A4", width = 210, height = 297),
+)
 
 """Create an empty verified model-space drawing with caller-owned metadata and schema registrations."""
 function new_drawing_project(metadata::ProjectMetadata, registry::SemanticSchemaRegistry,
@@ -62,5 +72,44 @@ function plan_drawing_sheet_reorder(project::CanonicalProject, action::ProjectId
         document.provenance)
     return _semantic_sld_plan(project, [
         _semantic_sld_command(action, 1, "sheet_order", ReplaceDrawingRecordPatch(replacement)),
+    ]; physical_topology_changed = false)
+end
+
+export plan_drawing_viewport_creation, drawing_viewport_frame
+
+_half_sheet_distance(value::ExactDecimal) = ExactDecimal(value.coefficient * 5, value.exponent - 1)
+
+"""Return the centered paper clip. The viewport origin translates model zero, independently of clipping."""
+function drawing_viewport_frame(sheet::DrawingSheet, viewport::DrawingViewport)
+    viewport.sheet == sheet.identity.id || _semantic_fail(:invalid_viewport_sheet,
+        "A model viewport must belong to this sheet.")
+    inset(total, extent) = _half_sheet_distance(_drafting_coordinate_sum(total,
+        ExactDecimal(-extent.coefficient, extent.exponent)))
+    return (DrawingCoordinate(inset(sheet.width, viewport.width), inset(sheet.height, viewport.height)),
+        viewport.width, viewport.height)
+end
+
+"""Add a centered model viewport without copying model entities into paper space."""
+function plan_drawing_viewport_creation(project::CanonicalProject, action::ProjectId,
+    paper::ProjectId, model::ProjectId, margin::ExactDecimal, scale::ExactDecimal,
+    rotation::ExactDecimal, offset::DrawingCoordinate, layers::AbstractVector{ProjectId})
+    document = _sheet_document(project, paper)
+    index = findfirst(sheet -> sheet.view == paper, project.drawings.sheets)
+    isnothing(index) && _semantic_fail(:invalid_viewport_sheet, "Choose a paper sheet first.")
+    sheet = project.drawings.sheets[index]
+    model in document.views && drawing_record(project.drawings, model).space == DrawingModelSpace ||
+        _semantic_fail(:invalid_viewport_view, "Choose a model view from the same document.")
+    any(item -> item.sheet == sheet.identity.id, project.drawings.viewports) &&
+        _semantic_fail(:duplicate_sheet_viewport, "This sheet already contains a viewport.")
+    isempty(layers) && _semantic_fail(:invalid_viewport_layer, "Choose at least one layer.")
+    margin.coefficient >= 0 || _semantic_fail(:invalid_viewport_geometry, "Margins cannot be negative.")
+    inset = ExactDecimal(-2 * margin.coefficient, margin.exponent)
+    center = DrawingCoordinate(_half_sheet_distance(sheet.width), _half_sheet_distance(sheet.height))
+    viewport = DrawingViewport(ObjectIdentity(ProjectId(action.value * ".viewport")),
+        sheet.identity.id, model, _translated_drafting_point(center, offset),
+        _drafting_coordinate_sum(sheet.width, inset), _drafting_coordinate_sum(sheet.height, inset),
+        scale, rotation, layers, sheet.provenance)
+    return _semantic_sld_plan(project, [
+        _semantic_sld_command(action, 1, "viewport", AddDrawingRecordPatch(viewport)),
     ]; physical_topology_changed = false)
 end

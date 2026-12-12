@@ -42,16 +42,17 @@ using AIMORAProject, AIMORAService, Test
         request_open(path) = dispatch("project.open", Dict("path" => path, "mode" => "drafting"))
         baseline = request_open(compact)
         targets = only(baseline["drawing_scene"]["symbol_instances"])["electrical_ports"]
+        @test all(row -> row["open"] && !isempty(row["label"]), targets)
         ids = [row["id"] for row in targets]
         endpoints = [row["point"] for row in targets]
         @test Set(ids) == Set([port.identity.id.value, other_port.identity.id.value])
         @test endpoints[1] != endpoints[2]
         points = [endpoints[1], [0.0, 40.0], endpoints[2]]
-        function edit(state, operation, revision; owners = String[], vertices = [])
+        function edit(state, operation, revision; owners = String[], vertices = [], attributes = Dict{String,Any}())
             dispatch("semantic.commit", Dict("project_id" => state["project_id"],
                 "base_revision" => revision, "transaction_id" => string(gensym(:conductor)),
                 "operation" => operation, "semantic_ids" => owners, "points" => vertices,
-                "attributes" => Dict{String,Any}()))
+                "attributes" => attributes))
         end
         split_open = request_open(joinpath(split, "project.aimora.yaml"))
         split_files = [joinpath(path, file) for (path, _, names) in walkdir(split)
@@ -67,7 +68,33 @@ using AIMORAProject, AIMORAService, Test
         wired = edit(baseline, "conductor.connect", baseline["revision"]; owners = ids, vertices = points)
         @test wired["status"] == "accepted"
         @test "study_results" in wired["invalidations"]
-        restored = edit(baseline, "edit.undo", wired["revision"])
+        paths = filter(row -> haskey(row, "electrical_node"), wired["drawing_scene"]["items"])
+        @test length(paths) == 2
+        node = only(unique(row["electrical_node"] for row in paths))
+        for route in paths
+            target = Dict("project_id" => baseline["project_id"], "asset_id" => node,
+                "projection_id" => route["owner_id"], "view_id" => baseline["drawing_view_id"])
+            inspection = dispatch("inspector.describe", target)
+            pins = inspection["values"]["connection.pins"]["value"]
+            @test all(id -> occursin(id, pins), ids)
+            @test_throws AIMORAService.ServiceError dispatch("inspector.describe",
+                merge(target, Dict("asset_id" => "node.unrelated")))
+        end
+        owner = [placement.identity.id.value]
+        @test_throws "quarter-turn" edit(baseline, "modify.rotate", wired["revision"];
+            owners = owner, vertices = [[0., 0.]], attributes = Dict("angle_degrees" => "45"))
+        rotated = edit(baseline, "modify.rotate_quarter", wired["revision"];
+            owners = owner, vertices = [[0., 0.]])
+        rotated_scene = rotated["drawing_scene"]
+        turned = only(s for s in rotated_scene["symbol_instances"] if s["owner_id"] == port.owner.value)
+        pins = Dict(row["id"] => row["point"] for row in turned["electrical_ports"])
+        @test all(pins[id] == [-point[2], point[1]] for (id, point) in zip(ids, endpoints))
+        routes = filter(row -> haskey(row, "electrical_node"), rotated_scene["items"])
+        @test Set(first(row["points"]) for row in routes) == Set(values(pins))
+        @test all(row -> last(row["points"]) == [0., 40.] && row["electrical_node"] == node, routes)
+        unturned = edit(baseline, "edit.undo", rotated["revision"])
+        @test unturned["drawing_scene"] == wired["drawing_scene"]
+        restored = edit(baseline, "edit.undo", unturned["revision"])
         @test restored["drawing_scene"] == baseline["drawing_scene"]
         @test !restored["modified"]
         repeated = edit(baseline, "edit.redo", restored["revision"])
