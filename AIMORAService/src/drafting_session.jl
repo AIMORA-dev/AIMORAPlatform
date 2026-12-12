@@ -746,22 +746,44 @@ function _drafting_equipment_rows(project, view)
         "model" => asset.asset_type.name.value) for asset in project.asset_library.assets]
 end
 
-function _drafting_description(session::DraftingSession)
-    layers = _drafting_layer_descriptions(session.revision.project, session.view, session.limits)
+function _drafting_views(project, view_id, limits)
+    view = AIMORAProject.drawing_record(project.drawings, view_id)
+    document = AIMORAProject.drawing_record(project.drawings, view.document)
+    length(document.views) <= limits.max_semantic_ids || throw(ServiceError(
+        "RESOURCE_TOO_LARGE", "Drawing view metadata exceeds the session item budget."))
+    rows = Dict{String,String}[]
+    for id in document.views
+        model = AIMORAProject.drawing_record(project.drawings, id)
+        model.space == AIMORAProject.DrawingModelSpace || continue
+        push!(rows, Dict("id" => id.value, "name" => model.name, "space" => "model"))
+    end
+    for id in document.sheets
+        sheet = AIMORAProject.drawing_record(project.drawings, id)
+        push!(rows, Dict("id" => sheet.view.value, "name" => sheet.name, "space" => "paper",
+            "sheet_id" => id.value))
+    end
+    return rows
+end
+
+function _drafting_description(session::DraftingSession; view_id = session.view)
+    project = session.revision.project
+    layers = _drafting_layer_descriptions(project, view_id, session.limits)
     description = Dict{String,Any}(
         "drawing_layers" => layers,
-        "drawing_blocks" => _drafting_block_descriptions(session.revision.project, session.view, session.limits),
-        "drawing_groups" => _drafting_group_descriptions(session.revision.project, session.view, session.limits),
-        "drawing_selection_sets" => _drafting_selection_set_descriptions(session.revision.project, session.view, session.limits),
-        "drawing_links" => _drafting_link_descriptions(session.revision.project, session.view, session.limits),
+        "drawing_blocks" => _drafting_block_descriptions(project, view_id, session.limits),
+        "drawing_groups" => _drafting_group_descriptions(project, view_id, session.limits),
+        "drawing_selection_sets" => _drafting_selection_set_descriptions(project, view_id, session.limits),
+        "drawing_links" => _drafting_link_descriptions(project, view_id, session.limits),
+        "drawing_views" => _drafting_views(project, view_id, session.limits),
+        "can_edit_sheets" => session.inline_updates,
         "revision" => drafting_revision(session),
         "modified" => session.revision.resolved_hash != session.saved_resolved_hash,
-        "drawing_view_id" => session.view.value,
+        "drawing_view_id" => view_id.value,
         "drawing_layer_id" => session.layer.value,
         "edit_operations" => ["draw.line", "draw.polyline", "draw.rectangle", "draw.text", "cross_reference.update", "cross_reference.detach", "draw.circle", "draw.arc", "draw.ellipse", "draw.dimension", "draw.radius_dimension", "draw.diameter_dimension", "draw.angle_dimension", "draw.leader", "draw.hatch", "draw.table", "modify.move", "modify.copy", "modify.scale", "modify.rotate", "modify.erase", "modify.mirror_horizontal", "modify.mirror_vertical", "modify.rotate_quarter", "modify.align_anchor_x", "modify.align_anchor_y", "modify.distribute_anchor_x", "modify.distribute_anchor_y", "modify.text", "modify.explode_paths", "modify.join_lines", "layer.create", "layer.update", "layer.delete", "modify.layer", "modify.appearance", "modify.break_at_point", "modify.trim", "modify.reverse_path", "edit.undo", "edit.redo"],
         "can_undo" => !isempty(session.history.undo),
         "can_redo" => !isempty(session.history.redo),
-        "drawing_scene" => _drafting_scene(session.revision.project, session.view, session.limits),
+        "drawing_scene" => _drafting_scene(project, view_id, session.limits),
     )
     append!(description["edit_operations"], ["clipboard.copy", "clipboard.cut", "clipboard.paste"])
     append!(description["edit_operations"], ["block.create", "block.insert", "block.explode"])
@@ -774,14 +796,34 @@ function _drafting_description(session::DraftingSession)
     append!(description["edit_operations"], ["measure.distance", "measure.area"])
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
+    push!(description["edit_operations"], "view.switch")
+    session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder"])
     if session.inline_updates &&
-        !isnothing(AIMORAProject.drawing_record(session.revision.project.drawings, session.view).semantic_view)
+        !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
         push!(description["edit_operations"], "conductor.connect")
     end
     append!(description["edit_operations"], sort!(collect(keys(_DRAFTING_LAYOUT_MODES))))
-    merge!(description, _drafting_study_description(session.revision.project))
-    description["equipment"] = _drafting_equipment_rows(session.revision.project, session.view)
+    merge!(description, _drafting_study_description(project))
+    description["equipment"] = _drafting_equipment_rows(project, view_id)
     return _bounded_drafting_response(session, description)
+end
+
+function _switch_drafting_view!(session::DraftingSession, request)
+    isempty(request["semantic_ids"]) && isempty(_drafting_points(request)) ||
+        throw(ServiceError("INVALID_REQUEST", "Switching views does not accept selected objects or points."))
+    selected = AIMORAProject.ProjectId(_required_string(request["attributes"], "view_id"; maximum_bytes = 512))
+    drawings = session.revision.project.drawings
+    previous = AIMORAProject.drawing_record(drawings, session.view)
+    target = AIMORAProject.drawing_record(drawings, selected)
+    target isa AIMORAProject.DrawingView && target.document == previous.document ||
+        throw(ServiceError("INVALID_REQUEST", "Choose a drawing view in the active document."))
+    result = merge(_drafting_description(session; view_id = selected), Dict{String,Any}(
+        "status" => "accepted", "changed_owner_ids" => String[], "affected_view_ids" => String[],
+        "invalidations" => String[], "issues" => Any[]))
+    result["equipment_library"] = _drafting_equipment_library(session; view_id = selected)
+    _bounded_drafting_response(session, result)
+    session.view = selected
+    return result
 end
 
 function _save_drafting_session!(state, project_id, session, registered_path, parameters)
@@ -1023,6 +1065,22 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
+    if operation in ("sheet.create", "sheet.reorder")
+        session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
+            "Sheet editing requires a compact project."))
+        isempty(points) || throw(ServiceError("INVALID_REQUEST", "Sheet edits do not accept drawing points."))
+        if operation == "sheet.reorder"
+            return AIMORAProject.plan_drawing_sheet_reorder(project, action, session.view, selection)
+        end
+        isempty(selection) || throw(ServiceError("INVALID_REQUEST",
+            "Creating a sheet does not accept selected objects."))
+        attributes = request["attributes"]
+        name = _required_string(attributes, "name"; maximum_bytes = 1024)
+        dimensions = map(("width", "height")) do key
+            AIMORAProject.parse_exact_decimal(_required_string(attributes, key; maximum_bytes = 64))
+        end
+        return AIMORAProject.plan_drawing_sheet_creation(project, action, session.view, name, dimensions...)
+    end
     operation == "conductor.connect" && return _drafting_direct_conductor_plan(session, action, selection, points)
     if operation == "inspector.change_rating"
         session.inline_updates && length(selection) == 1 && isempty(points) ||
@@ -1285,7 +1343,7 @@ function _drafting_plan(session::DraftingSession, request)
         isempty(history) && throw(ServiceError("DRAFTING_HISTORY_EMPTY", "No retained drawing edit is available."))
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
-        entry.kind == :layout && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
+        entry.kind in (:layout, :sheet) && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
         entry.kind == :conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
         entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
         entry.kind == :rating && return AIMORAProject._plan_engineering_field_replay(project, action, commands)
@@ -1787,6 +1845,7 @@ function _commit_drafting!(session::DraftingSession, request)
     )
     try
         clipboard_json = nothing
+        request["operation"] == "view.switch" && return _switch_drafting_view!(session, request)
         if request["operation"] in ("measure.distance", "measure.area")
             return _drafting_measurement_response(session, request)
         end
@@ -1818,7 +1877,9 @@ function _commit_drafting!(session::DraftingSession, request)
         end
         history_operation = request["operation"] in ("edit.undo", "edit.redo")
         operation = request["operation"]
-        history_kind = if haskey(_DRAFTING_LAYOUT_MODES, operation)
+        history_kind = if operation in ("sheet.create", "sheet.reorder")
+            :sheet
+        elseif haskey(_DRAFTING_LAYOUT_MODES, operation)
             :layout
         elseif operation == "conductor.connect"
             :conductor
@@ -1837,10 +1898,10 @@ function _commit_drafting!(session::DraftingSession, request)
         else
             AIMORAProject.apply_drafting_edit!(transaction, plan)
         end
-        view = AIMORAProject.drawing_record(transaction.working.drawings, session.view)
+        previous_view = AIMORAProject.drawing_record(session.revision.project.drawings, session.view)
         provenance = AIMORAProject.RevisionProvenance(
             AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"]))),
-            now(UTC), view.provenance,
+            now(UTC), previous_view.provenance,
         )
         revision = AIMORAProject.commit!(
             transaction, session.revision, session.revision.source_hash,
@@ -1851,25 +1912,47 @@ function _commit_drafting!(session::DraftingSession, request)
                 (AIMORAProject.InvalidateWorkflowResults, "workflow_results"))
             any(impact -> scope in impact.scopes, plan.invalidations) && push!(invalidations, name)
         end
+        view_id = session.view
+        if !any(view -> view.identity.id == view_id, revision.project.drawings.views)
+            fallback = findfirst(view -> view.document == previous_view.document &&
+                view.space == AIMORAProject.DrawingModelSpace, revision.project.drawings.views)
+            isnothing(fallback) && throw(ServiceError("DRAWING_VIEW_REQUIRED",
+                "The drawing has no model-space view to return to."))
+            view_id = revision.project.drawings.views[fallback].identity.id
+        end
         result = Dict{String,Any}(
             "status" => "accepted", "revision" => "sha256:" * revision.id.sha256,
             "modified" => revision.resolved_hash != session.saved_resolved_hash,
             "changed_owner_ids" => [id.value for id in plan.changed_owners],
             "affected_view_ids" => [session.view.value],
             "invalidations" => invalidations, "issues" => Any[],
-            "drawing_scene" => _drafting_scene(revision.project, session.view, session.limits),
-            "drawing_layers" => _drafting_layer_descriptions(revision.project, session.view, session.limits),
-            "drawing_blocks" => _drafting_block_descriptions(revision.project, session.view, session.limits),
-            "drawing_groups" => _drafting_group_descriptions(revision.project, session.view, session.limits),
-            "drawing_selection_sets" => _drafting_selection_set_descriptions(revision.project, session.view, session.limits),
-            "drawing_links" => _drafting_link_descriptions(revision.project, session.view, session.limits),
+            "drawing_scene" => _drafting_scene(revision.project, view_id, session.limits),
+            "drawing_layers" => _drafting_layer_descriptions(revision.project, view_id, session.limits),
+            "drawing_blocks" => _drafting_block_descriptions(revision.project, view_id, session.limits),
+            "drawing_groups" => _drafting_group_descriptions(revision.project, view_id, session.limits),
+            "drawing_selection_sets" => _drafting_selection_set_descriptions(revision.project, view_id, session.limits),
+            "drawing_links" => _drafting_link_descriptions(revision.project, view_id, session.limits),
             "can_undo" => request["operation"] == "edit.undo" ? length(session.history.undo) > 1 :
                 request["operation"] == "edit.redo" ? true : history_entry.retained_bytes <= session.history.maximum_bytes,
             "can_redo" => request["operation"] == "edit.undo" ? true :
                 request["operation"] == "edit.redo" ? length(session.history.redo) > 1 : false,
         )
         merge!(result, _drafting_study_description(revision.project))
-        result["equipment"] = _drafting_equipment_rows(revision.project, session.view)
+        result["equipment"] = _drafting_equipment_rows(revision.project, view_id)
+        sheet_history = operation == "edit.undo" ? last(session.history.undo).kind == :sheet :
+            operation == "edit.redo" && last(session.history.redo).kind == :sheet
+        if history_kind == :sheet || sheet_history || view_id != session.view
+            result["drawing_view_id"] = view_id.value
+            result["drawing_views"] = _drafting_views(revision.project, view_id, session.limits)
+            result["can_edit_sheets"] = session.inline_updates
+        end
+        if view_id != session.view
+            result["equipment_library"] = _drafting_equipment_library(session;
+                view_id, current = revision.project)
+            view = AIMORAProject.drawing_record(revision.project.drawings, view_id)
+            result["edit_operations"] = session.inline_updates && !isnothing(view.semantic_view) ?
+                ["conductor.connect"] : String[]
+        end
         isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)
         _bounded_drafting_response(session, result)
         if request["operation"] == "edit.undo"
@@ -1880,6 +1963,7 @@ function _commit_drafting!(session::DraftingSession, request)
             _remember_drafting_edit!(session.history, history_entry)
         end
         session.revision = revision
+        session.view = view_id
         session.revision_number += 1
         return result
     catch error

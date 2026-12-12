@@ -961,10 +961,7 @@ function _materialize_pages(
         id -> !startswith(id.value, page_prefix),
         collect(document.views),
     )
-    document_sheets = filter(
-        id -> !startswith(id.value, page_prefix),
-        collect(document.sheets),
-    )
+    generated_sheets = ProjectId[]
     usable_width = request.options.page_width - 2 * request.options.page_margin
     usable_height = request.options.page_height - 2 * request.options.page_margin
     for page in pages
@@ -1014,13 +1011,20 @@ function _materialize_pages(
             ),
         )
         push!(document_views, paper_view_id)
-        push!(document_sheets, sheet_id)
+        push!(generated_sheets, sheet_id)
     end
+    generated_ids = Set(generated_sheets)
+    document_sheets = filter(
+        id -> !startswith(id.value, page_prefix) || id in generated_ids,
+        collect(document.sheets),
+    )
+    retained_ids = Set(document_sheets)
+    append!(document_sheets, (id for id in generated_sheets if id ∉ retained_ids))
     updated_document = DrawingDocument(
         document.identity,
         document.name,
         sort!(unique(document_views); by = id -> id.value),
-        sort!(unique(document_sheets); by = id -> id.value),
+        document_sheets,
         document.provenance,
     )
     updated_documents = _merge_records(

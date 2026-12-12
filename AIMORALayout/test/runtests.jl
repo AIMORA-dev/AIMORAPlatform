@@ -207,6 +207,13 @@ end
     @test length(first_result.plan.boundaries) == 1
     @test length(first_result.plan.pages) >= 2
     @test length(first_result.project.drawings.sheets) == length(first_result.plan.pages)
+    sheet_order = reverse(collect(only(first_result.project.drawings.documents).sheets))
+    reorder = plan_drawing_sheet_reorder(first_result.project, ProjectId("action.reorder_sheets"),
+        view, sheet_order)
+    reordered = replay_commands(first_result.project, collect(reorder.commands))
+    regenerated = layout_project(reordered, request)
+    @test collect(only(regenerated.project.drawings.documents).sheets) == sheet_order
+    @test project_physics_hash(regenerated.project) == project_physics_hash(reordered)
     locked = only(
         filter(
             projection ->

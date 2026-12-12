@@ -132,7 +132,7 @@ Base.:(==)(left::DrawingView, right::DrawingView) =
     left.semantic_view == right.semantic_view &&
     left.provenance == right.provenance
 
-"""One stable drawing document and its complete view and sheet membership."""
+"""One stable drawing document with complete view membership and authored sheet order."""
 struct DrawingDocument
     identity::ObjectIdentity
     name::String
@@ -155,11 +155,9 @@ struct DrawingDocument
         )
         isempty(view_ids) &&
             _semantic_fail(:missing_document_view, "drawing document requires at least one view")
-        sheet_ids = _drawing_id_list(
-            sheets,
-            :duplicate_document_sheet,
-            "drawing document repeats a sheet ID",
-        )
+        sheet_ids = CanonicalList{ProjectId}(sheets)
+        length(sheet_ids) == length(Set(sheet_ids)) ||
+            _semantic_fail(:duplicate_document_sheet, "drawing document repeats a sheet ID")
         return new(identity, normalized, view_ids, sheet_ids, provenance)
     end
 end
@@ -1195,7 +1193,8 @@ function validate_drawing_workspace(project, workspace::DrawingWorkspace)
         any(views[id].space == DrawingModelSpace for id in document.views) ||
             _semantic_fail(:missing_model_space, "drawing document requires a model-space view")
         paper_views = Set(id for id in document.views if views[id].space == DrawingPaperSpace)
-        Set(sheets[id].view for id in document.sheets) == paper_views ||
+        length(document.sheets) == length(paper_views) &&
+            Set(sheets[id].view for id in document.sheets) == paper_views ||
             _semantic_fail(:paper_space_sheet_mismatch, "paper-space views and sheets must pair exactly")
     end
 

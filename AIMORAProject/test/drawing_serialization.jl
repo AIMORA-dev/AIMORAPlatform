@@ -92,6 +92,24 @@ using SHA
     roundtrip = serialize_drawing_workspace(parsed.value.project_id, parsed.value.workspace; symbols = collect(parsed.value.symbols), caches = [cache])
     @test collect(roundtrip.value.bytes) == collect(first.value.bytes)
 
+    second_sheet_view = DrawingView(identity("view.paper_second"), document_id, "A3",
+        DrawingPaperSpace, provenance)
+    second_sheet = DrawingSheet(identity("sheet.a3"), document_id, second_sheet_view.identity.id,
+        "A3", decimal(420), decimal(297), provenance)
+    sheet_order = [second_sheet.identity.id, sheet_id]
+    ordered_document = DrawingDocument(document.identity, document.name,
+        [model_view_id, paper_view_id, second_sheet_view.identity.id], sheet_order, provenance)
+    ordered_workspace = DrawingWorkspace(
+        documents = [ordered_document],
+        views = [model_view, paper_view, second_sheet_view],
+        sheets = [sheet, second_sheet],
+        layers = [layer],
+    )
+    serialized_order = serialize_drawing_workspace(parsed.value.project_id, ordered_workspace)
+    parsed_order = parse_drawing_workspace(collect(serialized_order.value.bytes))
+    @test collect(only(parsed_order.value.workspace.documents).sheets) == sheet_order
+    @test parsed_order.value.workspace == ordered_workspace
+
     recovered = parse_drawing_workspace(collect(first.value.bytes); available_cache_hashes = Dict("previews/main.bin" => repeat("b", 64)))
     @test isempty(recovered.value.missing_cache_paths)
     unknown_owner = DrawingSymbolBinding(ProjectId("projection.missing"), "power.busbar", "aimora-public-symbols", repeat("c", 64))

@@ -11,35 +11,12 @@ function _publish_directory_document(stage::String, relative::String,
 end
 
 function _publish_new_project_directory(stage::String, destination::String)
-    # The existence check and publication must be one filesystem operation.
-    # Base.mv may replace a concurrently created empty directory or fall back to copying.
-    @static if Sys.iswindows()
-        moved = ccall((:MoveFileExW, "kernel32"), stdcall, Int32,
-            (Ptr{UInt16}, Ptr{UInt16}, UInt32), Base.cwstring(stage),
-            Base.cwstring(destination), 0)
-        moved != 0 && return nothing
-        code = Base.Libc.GetLastError()
-        # ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS
-        code in (80, 183) || Base.windowserror("Publish project directory", code)
-    elseif Sys.islinux() || Sys.isapple()
-        @static if Sys.islinux()
-            at_fdcwd = Cint(-100)
-            rename_noreplace = Cuint(1)
-            moved = ccall(:renameat2, Cint, (Cint, Cstring, Cint, Cstring, Cuint),
-                at_fdcwd, stage, at_fdcwd, destination, rename_noreplace)
-        else
-            rename_excl = Cuint(0x00000004)
-            moved = ccall(:renamex_np, Cint, (Cstring, Cstring, Cuint),
-                stage, destination, rename_excl)
-        end
-        moved == 0 && return nothing
-        code = Base.Libc.errno()
-        code == Base.Libc.EEXIST || throw(SystemError("Publish project directory", code))
-    else
-        _semantic_fail(:project_publication_boundary,
-            "Atomic publication of a new project directory is unavailable on this platform.")
-    end
-    _semantic_fail(:project_output_exists, "Project directory appeared during publication.")
+    outcome = AIMORAFormats._rename_directory_noreplace(stage, destination)
+    outcome === :published && return nothing
+    outcome === :exists && _semantic_fail(
+        :project_output_exists, "Project directory appeared during publication.")
+    _semantic_fail(:project_publication_boundary,
+        "Atomic publication of a new project directory is unavailable on this platform.")
 end
 
 """Publish a new split-section project directory; never overwrite existing work."""

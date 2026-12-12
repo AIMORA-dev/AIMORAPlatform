@@ -108,16 +108,19 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     return project.plan_equipment_placement(current, action, asset, ports, semantic, drawing; record)
 end
 
-function _drafting_equipment_library(session::DraftingSession)
-    current = session.revision.project
+function _drafting_equipment_library(session::DraftingSession; view_id = session.view,
+    current = session.revision.project)
+    view = AIMORAProject.drawing_record(current.drawings, view_id)
     previews = Dict{String,Any}()
     for entry in AIMORACatalogs.native_equipment_library_document(; authoring = true)["entries"]
         id = entry["id"]
         spec = get(_AUTHORING_SPECIFICATIONS, id, nothing)
-        available = session.inline_updates && !isnothing(spec) &&
+        available = session.inline_updates && !isnothing(view.semantic_view) && !isnothing(spec) &&
             any(item -> item.identity == _authoring_schema(spec.model), current.registry.schemas)
         reason = available ? "" : isnothing(spec) ?
             "Canonical placement is unavailable for this equipment model." :
+            view.space == AIMORAProject.DrawingPaperSpace ?
+            "Switch to model space to place circuit equipment." :
             "Create a new compact circuit drawing to place this equipment."
         row = Dict{String,Any}("available" => available, "reason" => reason)
         symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, entry["symbol_id"], nothing)

@@ -273,6 +273,22 @@ end
     @test semantic_error_code(() -> validate_project(invalid_sheet)) ==
         :drawing_sheet_not_paper_space
 
+    repeated_view_sheet = DrawingSheet(ObjectIdentity(ProjectId("drawing.sheet.second")),
+        fixture.sheet.document, fixture.sheet.view, "Second", fixture.sheet.width,
+        fixture.sheet.height, fixture.provenance)
+    document = DrawingDocument(fixture.document.identity, fixture.document.name,
+        collect(fixture.document.views), [fixture.sheet.identity.id, repeated_view_sheet.identity.id],
+        fixture.provenance)
+    records = AIMORAProject._drawing_records(fixture.workspace)
+    records[findfirst(item -> item.identity.id == document.identity.id, records)] = document
+    push!(records, repeated_view_sheet)
+    shared_paper_view = unverified_with_drawings(
+        fixture.project,
+        AIMORAProject._drawing_workspace(records),
+    )
+    @test semantic_error_code(() -> validate_project(shared_paper_view)) ==
+        :paper_space_sheet_mismatch
+
     recursive_entity = DrawingEntity(
         fixture.block_member.identity,
         fixture.block.identity.id,

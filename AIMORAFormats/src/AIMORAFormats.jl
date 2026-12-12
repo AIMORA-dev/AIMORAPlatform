@@ -267,6 +267,7 @@ export ArtifactEnvelope,
     validate_format_tree
 
 include("source_documents.jl")
+include("directory_publication.jl")
 include("format_values.jl")
 include("restricted_yaml.jl")
 include("canonical_json.jl")
