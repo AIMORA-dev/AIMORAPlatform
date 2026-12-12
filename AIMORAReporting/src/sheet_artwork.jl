@@ -151,3 +151,28 @@ function sheet_index_artwork(width::Real, height::Real, margin::Real, equipment:
     push!(rules, (m, y, m + 160, y, 0.35))
     return SheetArtwork(rules, cells, marks)
 end
+
+export model_window_placement
+
+"""Place a model rectangle (left, top, right, bottom) on paper, without mutating a drawing."""
+function model_window_placement(width::Float64, height::Float64, margin::Float64,
+    window::NTuple{4,Float64}; scale::Union{Nothing,Float64} = nothing, center::Bool = true)
+    all(isfinite, (width, height, margin, window...)) &&
+        0 <= margin && 2margin < min(width, height) ||
+        throw(ArgumentError("Choose positive paper dimensions and a margin that fits."))
+    left, top, right, bottom = window
+    w, h = right - left, bottom - top
+    isfinite(w) && isfinite(h) && min(w, h) > 0 ||
+        throw(ArgumentError("The bottom right corner must follow the top left corner."))
+    usable_width, usable_height = width - 2margin, height - 2margin
+    factor = isnothing(scale) ? min(usable_width / w, usable_height / h) : scale
+    isfinite(factor) && factor > 0 || throw(ArgumentError("Choose a positive plot scale."))
+    dx, dy = w * factor, h * factor
+    dx <= usable_width + 8eps(width) && dy <= usable_height + 8eps(height) ||
+        throw(ArgumentError("The model window would be clipped. Reduce the scale or choose Fit."))
+    x = center ? (width - dx) / 2 : margin
+    y = center ? (height - dy) / 2 : margin
+    origin = (x - left * factor, y - top * factor)
+    all(isfinite, origin) && min(dx, dy) > 0 || throw(ArgumentError("Window exceeds plot range."))
+    return (; origin, clip = (x, y, dx, dy), scale = factor)
+end

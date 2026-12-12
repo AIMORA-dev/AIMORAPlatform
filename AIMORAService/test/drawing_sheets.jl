@@ -119,6 +119,24 @@ end
         full_model = edit("draw.line", String[], [[0.0, -30.0], [0.0, 30.0]];
             attributes = Dict("layer_id" => extra_layer))["drawing_scene"]["items"]
         @test length(full_model) == length(model_items) + 1
+        before_plot = describe()
+        function plot(window = nothing; view = model_id)
+            parameters = Dict{String,Any}("project_id" => project_id,
+                "base_revision" => revision[], "plot_view" => view)
+            isnothing(window) || (parameters["window"] = window)
+            return AIMORAService.dispatch_request!(state, "model", "project.describe", parameters).result
+        end
+        @test plot()["scene"]["items"] == full_model
+        window = Dict{String,Any}("width" => 420, "height" => 297, "margin" => 10,
+            "left" => -50, "top" => -40, "right" => 50, "bottom" => 40, "center" => true)
+        projection = only(plot(window)["scene"]["paper"]["viewports"])
+        @test projection["model"]["items"] == full_model
+        @test projection["origin"] == [210, 148.5]
+        @test projection["scale"] == 277 / 80
+        @test_throws ServiceError plot(merge(window, Dict("scale" => 4)))
+        @test_throws ServiceError plot(merge(window, Dict("right" => false)))
+        @test_throws ServiceError plot(window; view = detail["id"])
+        @test describe() == before_plot
         paper = switch(plan["id"])["drawing_scene"]
         @test paper["paper"]["width"] == 420
         @test isempty(paper["paper"]["viewports"])

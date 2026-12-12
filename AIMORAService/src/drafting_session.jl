@@ -961,12 +961,54 @@ function _drafting_views(project, view_id, limits)
     return rows
 end
 
+function _model_plot_description(session, parameters, revision)
+    project = session.revision.project
+    view = AIMORAProject.drawing_record(project.drawings, session.view)
+    _required_string(parameters, "plot_view"; maximum_bytes = 1024) == session.view.value &&
+        view.space == AIMORAProject.DrawingModelSpace && !haskey(parameters, "sheet_range") ||
+        throw(ServiceError("INVALID_REQUEST", "Choose the current model view to plot."))
+    model = _drafting_scene(project, session.view, session.limits; plotting = true)
+    result = Dict{String,Any}("revision" => revision, "view" => session.view.value, "scene" => model)
+    if !haskey(parameters, "window")
+        result["sizes"] = [Dict("name" => size.name, "width" => size.width, "height" => size.height)
+            for size in AIMORAProject.drawing_sheet_sizes()]
+        return _bounded_drafting_response(session, result)
+    end
+    request = parameters["window"]
+    request isa AbstractDict && get(request, "center", nothing) isa Bool ||
+        throw(ServiceError("INVALID_REQUEST", "Expected model window and centering."))
+    function number(key)
+        value = get(request, key, nothing)
+        value isa Real && !(value isa Bool) && isfinite(value) ||
+            throw(ServiceError("INVALID_REQUEST", "Expected finite plot dimensions."))
+        return Float64(value)
+    end
+    width, height, margin = number("width"), number("height"), number("margin")
+    box = (number("left"), number("top"), number("right"), number("bottom"))
+    scale = haskey(request, "scale") ? number("scale") : nothing
+    placement = try
+        AIMORAReporting.model_window_placement(width, height, margin, box;
+            scale, center = request["center"])
+    catch err
+        err isa ArgumentError || rethrow()
+        throw(ServiceError("INVALID_REQUEST", err.msg))
+    end
+    viewport = Dict{String,Any}("id" => session.view.value, "model" => model,
+        "origin" => collect(placement.origin), "clip" => collect(placement.clip),
+        "rotation" => 0, "scale" => placement.scale)
+    result["scene"] = Dict{String,Any}("items" => Any[], "unsupported_owner_ids" => String[],
+        "paper" => Dict("item_id" => "1", "width" => width, "height" => height,
+            "viewports" => [viewport]))
+    return _bounded_drafting_response(session, result)
+end
+
 # Read a contiguous range in document order without changing session.view,
 # selection or history. Limit the combined response while building it.
 function _describe_drafting_sheets(session::DraftingSession, parameters)
     revision = drafting_revision(session)
     _required_semantic_revision(parameters) == revision ||
         throw(ServiceError("REVISION_CONFLICT", "The drawing changed before plotting."))
+    haskey(parameters, "plot_view") && return _model_plot_description(session, parameters, revision)
     selection = parameters["sheet_range"]
     selection isa AbstractDict || throw(ServiceError("INVALID_REQUEST", "Expected a sheet range."))
     start = _required_nonnegative_integer(selection, "first")

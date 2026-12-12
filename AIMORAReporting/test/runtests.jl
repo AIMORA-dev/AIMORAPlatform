@@ -236,3 +236,17 @@ end
     @test_throws ArgumentError sheet_index_artwork(297, 50, 10, true, true, String[], rows)
     @test_throws ArgumentError sheet_index_artwork(297, 210, 10, true, true, String[], [rows; rows])
 end
+
+@testset "Model plot placement and clipping" begin
+    box = (-30.0, -10.0, 70.0, 10.0)
+    fitted = model_window_placement(420.0, 297.0, 10.0, box)
+    @test fitted.scale == 4.0
+    @test fitted.origin == (130.0, 148.5)
+    @test fitted.clip == (10.0, 108.5, 400.0, 80.0)
+    anchored = model_window_placement(210.0, 297.0, 5.0, box; scale = 1.5, center = false)
+    @test anchored.origin == (50.0, 20.0)
+    @test anchored.clip == (5.0, 5.0, 150.0, 30.0)
+    @test_throws ArgumentError model_window_placement(210.0, 297.0, 5.0, box; scale = 2.01)
+    @test_throws ArgumentError model_window_placement(210.0, 297.0, 105.0, box)
+    @test_throws ArgumentError model_window_placement(210.0, 297.0, 0.0, (0.0, 0.0, Inf, 2.0))
+end

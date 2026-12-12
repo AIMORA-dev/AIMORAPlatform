@@ -203,7 +203,7 @@ function _describe_project(state::ServiceState, parameters::AbstractDict)
     record === nothing &&
         throw(ServiceError("RESOURCE_NOT_FOUND", "The requested project is not open."))
     provider = get(state.semantic_edit_providers, project_id, nothing)
-    if haskey(parameters, "sheet_range")
+    if haskey(parameters, "sheet_range") || haskey(parameters, "plot_view")
         (isnothing(provider) || isnothing(provider.describe_sheets)) && throw(ServiceError(
             "RESOURCE_NOT_FOUND", "This project has no paper sheet provider."))
         return provider.describe_sheets(parameters)
