@@ -251,6 +251,19 @@ end
         @test save()["saved"]
         restored = open_project(path).value.project
         @test AIMORAService._drafting_scene(restored, ProjectId(summary["id"]), configuration.limits) == reversed
+        # Keep inventory, but omit screen-only geometry and its sheet references.
+        edit("layer.update"; attributes = Dict("layer_id" => layer,
+            "name" => "Working", "visible" => true, "printable" => false))
+        @test "R1" in texts(describe()["drawing_scene"])
+        pages = AIMORAService.dispatch_request!(state, "paper", "project.describe",
+            Dict("project_id" => project_id, "base_revision" => revision[],
+                "sheet_range" => Dict("first" => 1, "last" => 2))).result["pages"]
+        @test pages[1]["scene"]["paper"]["index"]["asset_ids"] == [tag["owner_id"]]
+        @test "Not plotted" in texts(pages[1]["scene"])
+        @test !("2/C4" in texts(pages[1]["scene"]))
+        @test "2/C4" in texts(describe()["drawing_scene"])
+        @test isempty(only(pages[2]["scene"]["paper"]["viewports"])["model"]["symbol_instances"])
+        @test edit("edit.undo")["drawing_scene"] == reversed
     end
 end
 end

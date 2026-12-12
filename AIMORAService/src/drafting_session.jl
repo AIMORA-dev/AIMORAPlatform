@@ -286,10 +286,12 @@ function _sheet_legend_scene(marks, point_count, limits)
 end
 
 # Resolve the same projected insertion points, layer mask and viewport transform as the canvas.
-function _sheet_equipment_bindings(project, document, limits)
+_display_layer(layer, plotting) = layer.visible && (!plotting || layer.printable)
+
+function _sheet_equipment_bindings(project, document, limits; plotting = false)
     drawings = project.drawings
     owners = Dict(record.identity.id => record.semantic_owner for record in project.graphs.view_projections)
-    visible = Set(layer.identity.id for layer in drawings.layers if layer.visible)
+    visible = Set(layer.identity.id for layer in drawings.layers if _display_layer(layer, plotting))
     by_view = Dict{AIMORAProject.ProjectId,Vector{AIMORAProject.DrawingProjection}}()
     for projection in drawings.projections
         projection.layer in visible || continue
@@ -339,12 +341,12 @@ function _sheet_equipment_bindings(project, document, limits)
         symbol = something(_drafting_projection_symbol_id(asset, nothing), "")
         push!(rows, AIMORAReporting.SheetEquipmentBinding(id.value,
             AIMORAProject._circuit_device_name(project, asset), asset.asset_type.name.value,
-            symbol, _drafting_equipment_caption("", asset), get(pages, id, String[])))
+            symbol, _drafting_equipment_caption("", asset), get(pages, id, plotting ? ["Not plotted"] : String[])))
     end
     return rows
 end
 
-function _drafting_scene(project, view_id, limits; layer_filter = nothing,
+function _drafting_scene(project, view_id, limits; layer_filter = nothing, plotting = false,
     point_count = Ref(0), port_count = Ref(0))
     items = Any[]
     styles = Dict(style.identity.id => style for style in project.drawings.styles)
@@ -668,7 +670,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing,
         add_item(entity, "line", [to_coordinate([bx - px, by - py]), to_coordinate(tip)];
             owner_id, presentation_id = presentation_id * ".arrow2")
     end
-    visible_layers = Set(layer.identity.id for layer in project.drawings.layers if layer.visible)
+    visible_layers = Set(layer.identity.id for layer in project.drawings.layers if _display_layer(layer, plotting))
     isnothing(layer_filter) || intersect!(visible_layers, layer_filter)
     function render_entity(entity; owner_id = entity.identity.id.value,
         presentation_id = entity.identity.id.value, member_id = nothing)
@@ -840,7 +842,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing,
         window.sheet == sheet.identity.id || continue
         corner, width, height = AIMORAProject.drawing_viewport_frame(sheet, window)
         model = _drafting_scene(project, window.view, limits; layer_filter = window.visible_layers,
-            point_count, port_count)
+            plotting, point_count, port_count)
         total += 1 + length(model["items"]) + length(model["symbol_instances"]) +
             length(model["unsupported_owner_ids"])
         total <= limits.max_semantic_ids || throw(ServiceError("RESOURCE_TOO_LARGE",
@@ -871,7 +873,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing,
     if !isnothing(sheet.index)
         document = AIMORAProject.drawing_record(project.drawings, sheet.document)
         index = sheet.index
-        assets = index.equipment || index.legend ? _sheet_equipment_bindings(project, document, limits) :
+        assets = index.equipment || index.legend ? _sheet_equipment_bindings(project, document, limits; plotting) :
             AIMORAReporting.SheetEquipmentBinding[]
         margin = isnothing(sheet.frame) ? 10.0 : display_number(sheet.frame.margin)
         notes = collect(index.notes)
@@ -982,7 +984,7 @@ function _describe_drafting_sheets(session::DraftingSession, parameters)
     for position in start:stop
         sheet = AIMORAProject.drawing_record(project.drawings, document.sheets[position])
         scene = _drafting_scene(project, sheet.view, session.limits;
-            point_count = points, port_count = ports)
+            plotting = true, point_count = points, port_count = ports)
         page = Dict{String,Any}("position" => position, "view" => sheet.view.value,
             "name" => sheet.name, "scene" => scene)
         remaining -= ncodeunits(JSON3.write(page)) + 1
