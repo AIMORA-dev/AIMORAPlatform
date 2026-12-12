@@ -221,6 +221,11 @@ end
         @test table["asset_ids"] == [tag["owner_id"]]
         @test "R1" in texts(result)
         @test "passive.resistor" in texts(result)
+        key = table["key"]
+        @test isempty(key["items"])
+        @test only(key["symbol_instances"])["owner_id"] == "passive.resistor"
+        @test only(key["symbol_geometries"])["symbol_id"] == "passive.resistor"
+        @test !haskey(only(key["symbol_instances"]), "electrical_ports")
         @test "1. All dimensions in mm" in texts(result)
         # Rotation sends (10, 20) to (170, 168.5) on the first sheet.
         @test "1/C4" in texts(result)

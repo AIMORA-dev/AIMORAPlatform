@@ -230,6 +230,8 @@ end
     @test labels[6:9] == ["C-01", "Power cable", "120 m", "Unplaced"]
     @test labels[10:13] == ["R1", "Resistor", "2 Ω", "1/A2, 3/B1"]
     @test count(==("passive.resistor"), labels) == 1
+    @test last.(index.symbols) == ["network.cable", "passive.resistor"]
+    @test first(index.symbols)[1] == (11.0, 52.5, 18.0, 6.0)
     @test last(labels) == "1. For review"
     @test_throws ArgumentError sheet_index_artwork(297, 50, 10, true, true, String[], rows)
     @test_throws ArgumentError sheet_index_artwork(297, 210, 10, true, true, String[], [rows; rows])

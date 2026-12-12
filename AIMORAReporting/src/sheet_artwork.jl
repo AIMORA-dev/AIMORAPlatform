@@ -6,7 +6,10 @@ export SheetArtwork, sheet_frame_artwork
 struct SheetArtwork
     rules::Vector{NTuple{5,Float64}} # x1, y1, x2, y2, lineweight
     cells::Vector{Tuple{NTuple{4,Float64},String}} # x, y, width, height, text
+    symbols::Vector{Tuple{NTuple{4,Float64},String}} # legend rectangle and registered symbol ID
 end
+
+SheetArtwork(rules, cells) = SheetArtwork(rules, cells, Tuple{NTuple{4,Float64},String}[])
 
 function sheet_frame_artwork(width::Real, height::Real, margin::Real, columns::Int, rows::Int)
     w, h, m = Float64(width), Float64(height), Float64(margin)
@@ -105,6 +108,7 @@ function sheet_index_artwork(width::Real, height::Real, margin::Real, equipment:
     allunique(a.id for a in assets) || throw(ArgumentError("Duplicate schedule owner."))
     rules = NTuple{5,Float64}[]
     cells = Tuple{NTuple{4,Float64},String}[]
+    marks = Tuple{NTuple{4,Float64},String}[]
     y = m
     function row(widths, labels)
         y + 7 <= h - m || throw(ArgumentError("The sheet index needs a taller sheet or fewer rows."))
@@ -133,8 +137,9 @@ function sheet_index_artwork(width::Real, height::Real, margin::Real, equipment:
         line("Symbol legend")
         symbols = sort!(unique([(a.symbol, a.model) for a in assets if !isempty(a.symbol)]))
         isempty(symbols) && line("No registered symbols")
-        for pair in symbols
-            row((80.0, 80.0), pair)
+        for (symbol, model) in symbols
+            push!(marks, ((m + 1, y + 0.5, 18.0, 6.0), symbol))
+            row((20.0, 70.0, 70.0), ("", symbol, model))
         end
     end
     if !isempty(notes)
@@ -144,5 +149,5 @@ function sheet_index_artwork(width::Real, height::Real, margin::Real, equipment:
         end
     end
     push!(rules, (m, y, m + 160, y, 0.35))
-    return SheetArtwork(rules, cells)
+    return SheetArtwork(rules, cells, marks)
 end

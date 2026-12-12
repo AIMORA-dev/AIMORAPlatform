@@ -185,12 +185,16 @@ function _drawing_symbol_matrix(scale_x, scale_y, rotation_degrees, translation_
         Float64(translation_x), Float64(translation_y))
 end
 
-function _drawing_symbol_projection_matrix(projection, variant)
+function _drawing_symbol_local_matrix(variant)
     local_transform = variant.transform
-    local_matrix = _drawing_symbol_matrix(
+    return _drawing_symbol_matrix(
         Float64(local_transform.scale_x.value), Float64(local_transform.scale_y.value),
         local_transform.rotation_degrees, Float64(local_transform.translation.x.value),
         Float64(local_transform.translation.y.value))
+end
+
+function _drawing_symbol_projection_matrix(projection, variant)
+    local_matrix = _drawing_symbol_local_matrix(variant)
     projected = _drawing_symbol_matrix(
         parse(Float64, string(projection.scale)), parse(Float64, string(projection.scale)),
         parse(Float64, string(projection.rotation_degrees)),
@@ -246,6 +250,38 @@ function _drafting_equipment_caption(name, asset; electrical_only = false)
             (!electrical_only || startswith(string(property.path), "electrical."))]
     isempty(values) && return name
     return isempty(name) ? join(values, ", ") : name * " · " * join(values, ", ")
+end
+
+function _sheet_legend_scene(marks, point_count, limits)
+    geometries, instances = Any[], Any[]
+    keys = Dict{String,UInt64}()
+    for (index, ((x, y, width, height), id)) in enumerate(marks)
+        symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, id, nothing)
+        isnothing(symbol) && throw(ArgumentError("Unresolved legend symbol $id."))
+        key = get!(keys, id) do
+            identity = UInt64(index)
+            geometry, _ = _drawing_symbol_geometry(symbol, symbol.default_state, "detail", identity)
+            point_count[] += sum(length(primitive["points"]) for primitive in geometry["primitives"])
+            point_count[] <= limits.max_semantic_points || throw(ServiceError(
+                "RESOURCE_TOO_LARGE", "The legend exceeds the drawing point budget."))
+            push!(geometries, geometry)
+            identity
+        end
+        bounds = AIMORASymbols.symbol_projection_bounds(symbol)
+        x0, x1 = Float64(bounds.minimum.x.value), Float64(bounds.maximum.x.value)
+        y0, y1 = Float64(bounds.minimum.y.value), Float64(bounds.maximum.y.value)
+        scale = min(width / (x1 - x0), height / (y1 - y0))
+        isfinite(scale) && scale > 0 || throw(ArgumentError("Invalid legend bounds for $id."))
+        variant = AIMORASymbols.select_variant(symbol; state = symbol.default_state, level_of_detail = "detail")
+        a, b, c, d, tx, ty = _drawing_symbol_local_matrix(variant)
+        matrix = [a * scale, b * scale, c * scale, d * scale,
+            x + width / 2 + scale * (tx - (x0 + x1) / 2),
+            y + height / 2 + scale * (ty - (y0 + y1) / 2)]
+        push!(instances, Dict{String,Any}("item_id" => string(index), "owner_id" => id,
+            "geometry_id" => string(key), "transform" => matrix))
+    end
+    return Dict{String,Any}("items" => Any[], "unsupported_owner_ids" => String[],
+        "symbol_geometries" => geometries, "symbol_instances" => instances)
 end
 
 # Resolve the same projected insertion points, layer mask and viewport transform as the canvas.
@@ -843,6 +879,9 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing,
         try
             artwork = AIMORAReporting.sheet_index_artwork(display_number(sheet.width),
                 display_number(sheet.height), margin, index.equipment, index.legend, notes, assets)
+            if !isempty(artwork.symbols)
+                data["key"] = _sheet_legend_scene(artwork.symbols, point_count, limits)
+            end
             merge!(data, artwork_data(artwork))
         catch err
             err isa ArgumentError || rethrow()
