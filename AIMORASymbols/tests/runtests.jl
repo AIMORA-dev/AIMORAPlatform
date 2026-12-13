@@ -12,7 +12,7 @@ const EXPECTED_IDS = Set([
     "measurement.current_transformer", "measurement.voltage_transformer", "network.cable", "network.overhead_line",
     "passive.inductor", "passive.resistor", "passive.series_rl_branch", "passive.shunt_capacitor", "passive.shunt_reactor", "power.busbar", "power.ground", "power.junction", "power.source", "power.step_voltage_source", "power.terminal",
     "protection.fuse", "protection.surge_arrester", "storage.battery", "switching.circuit_breaker",
-    "switching.disconnector", "transformer.two_winding",
+    "switching.disconnector", "transformer.two_winding", "transformer.three_winding",
 ])
 
 @testset "canonical primitive-vector symbol library" begin
@@ -20,7 +20,7 @@ const EXPECTED_IDS = Set([
     @test library.id == "aimora-public-symbols"
     @test library.version == "0.1.0"
     @test Set(keys(library.symbols)) == EXPECTED_IDS
-    @test length(library.symbols) == 25
+    @test length(library.symbols) == 26
 
     primitive_types = Set{DataType}()
     targets = (RetainedSceneTarget(), ReferenceGeometryTarget(), PdfVectorTarget(), DxfBlockTarget())

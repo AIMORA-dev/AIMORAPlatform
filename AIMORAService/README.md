@@ -140,3 +140,25 @@ GUI040 does not yet provide:
 AIMORA-authored content is distributed under the PolyForm Noncommercial License 1.0.0.
 Clearly identified third-party material retains its own terms. Commercial use outside the
 licence requires a separate written agreement with Ahmed Elkholy.
+
+## Equipment integration tests
+
+Run the following checks from a configured workspace root containing sibling Resources, Platform and Engine checkouts. The tests use temporary copies of the example files.
+
+```sh
+julia --project=AIMORAPlatform/AIMORAService AIMORAPlatform/AIMORAService/test/transformer_inputs.jl
+julia --project=AIMORAPlatform/AIMORAService AIMORAPlatform/AIMORAService/test/industrial_equipment.jl
+julia --project=AIMORAPlatform/AIMORAService AIMORAPlatform/AIMORAService/test/industrial_placement.jl
+```
+
+With a compatible production backend configured through `AIMORA_STUDY_SOLVER_PATH`, run the connected series RLC regression separately.
+
+```sh
+julia --project=AIMORAPlatform/AIMORAService AIMORAPlatform/AIMORAService/test/series_rlc_inspector.jl
+```
+
+For a model family, `equipment.place` accepts `model_id`, `model_version` and `model_inputs` with the same nameplate paths as Inspector edits. Enter scalar values as text. Supply `nameplate.loading` as rows containing unique `row_id` and text values for `primary`, `secondary` and `tertiary` in MVA. The native placement form prompts for required fields. The Inspector after placement also exposes the optional fields listed in `after_placement`, including loading combinations. Model changes preserve compatible entries. Clear any incompatible entries explicitly and disconnect a wired tertiary before removing its winding.
+
+The Inspector’s `drawing.convention` choice applies to a single asset for the current session. Submit it separately from equipment edits. The change leaves the saved project, undo history, engineering revision and study validity unchanged. The dated graphic references and presentation limits are in the AIMORACatalogs documentation.
+
+The series RLC test compares 1,001 voltage and current samples with the public example, doubles series resistance through the Inspector and checks the new revision after save and reopen. The industrial drawing has no supported study realization. Its transformer clock preview changes the metadata reference only.

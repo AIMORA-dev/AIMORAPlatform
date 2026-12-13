@@ -28,7 +28,7 @@ include("semantic_symbol_fixture.jl")
     instance = only(scene["symbol_instances"])
     @test geometry["symbol_id"] == "transformer.two_winding"
     @test geometry["content_sha256"] ==
-          "47b89e33f5dccff4a599cd398827b9d32de8380d525c6a890630a4914380f849"
+          "2c68e4e5ec6d1fabb1e90cf69115acc79e28464d3ac9093199b18a046a95b879"
     @test instance["owner_id"] == asset.identity.id.value
     @test instance["projection_id"] == projection.identity.id.value
     @test instance["transform"] ≈ [0.0, 1.5, -1.5, 0.0, 25.0, 40.0]

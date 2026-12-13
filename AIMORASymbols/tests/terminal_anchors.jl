@@ -57,3 +57,19 @@ println("REGISTERED_SYMBOL_TERMINAL_ANCHORS_VERIFIED")
         end
     end
 end
+
+@testset "Single-line convention preserves every terminal anchor" begin
+    library = load_library(SYMBOL_ROOT)
+    for id in ("transformer.two_winding", "transformer.three_winding", "passive.resistor", "passive.shunt_capacitor")
+        symbol = library.symbols[id]
+        @test select_variant(symbol; level_of_detail = "iec_sld").level_of_detail == "iec_sld"
+        @test geometry_signature(compile_symbol(symbol, RetainedSceneTarget(); level_of_detail = "iec_sld")) !=
+            geometry_signature(compile_symbol(symbol, RetainedSceneTarget()))
+        for port in symbol.ports, rotation in symbol.rotations
+            anchor(level) = symbol_terminal_anchor(symbol, port.id; rotation_degrees = rotation, level_of_detail = level)
+            a, b = anchor("detail"), anchor("iec_sld")
+            @test (a.position.x.value, a.position.y.value, a.direction_degrees) ==
+                (b.position.x.value, b.position.y.value, b.direction_degrees)
+        end
+    end
+end

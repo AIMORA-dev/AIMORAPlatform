@@ -10,5 +10,5 @@ symbols = [
   "measurement.current_transformer", "measurement.voltage_transformer", "network.cable", "network.overhead_line",
   "passive.inductor", "passive.resistor", "passive.series_rl_branch", "passive.shunt_capacitor", "passive.shunt_reactor", "power.busbar", "power.ground", "power.junction", "power.source", "power.step_voltage_source", "power.terminal",
   "protection.fuse", "protection.surge_arrester", "storage.battery", "switching.circuit_breaker",
-  "switching.disconnector", "transformer.two_winding",
+  "switching.disconnector", "transformer.two_winding", "transformer.three_winding",
 ]

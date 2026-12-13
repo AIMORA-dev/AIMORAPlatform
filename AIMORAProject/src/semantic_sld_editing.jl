@@ -93,6 +93,36 @@ function plan_layout_drawing_replay(project::CanonicalProject, action::ProjectId
     return _semantic_sld_plan(project, replay; physical_topology_changed = false)
 end
 
+# Introduction of a type belongs to the first placement transaction. Undo must
+# remove its declaration only after the last dependent record has gone.
+struct EquipmentSchemaPatch <: ProjectPatch
+    owner::ProjectId
+    schema::SemanticSchema
+    install::Bool
+end
+_inverse_patch(p::EquipmentSchemaPatch, ::CanonicalProject) = EquipmentSchemaPatch(p.owner, p.schema, !p.install)
+_patch_signature(p::EquipmentSchemaPatch) = "equipment-schema:$(p.owner.value):$(p.schema.identity.uuid):$(p.install)"
+_declared_patch_effect(::CanonicalProject, p::EquipmentSchemaPatch) = _record_effect(p.owner)
+
+function _apply_patch(project::CanonicalProject, patch::EquipmentSchemaPatch)
+    existing = project.registry
+    schema = patch.schema
+    if patch.install
+        any(item -> item.identity == schema.identity, existing.schemas) &&
+            _semantic_fail(:duplicate_equipment_schema, "The equipment declaration already exists.")
+        registry = register_schema(existing, schema)
+    else
+        schema in existing.schemas && !any(record -> record.schema == schema.identity, project.records) ||
+            _semantic_fail(:equipment_schema_in_use, "Only an unused placement declaration can be removed.")
+        registry = SemanticSchemaRegistry(collect(existing.namespaces),
+            SemanticSchema[item for item in existing.schemas if item != schema])
+    end
+    updated = CanonicalProject(project.metadata, registry, project.units, collect(project.records),
+        project.graphs, project.asset_library, project.hierarchy, project.control_system,
+        project.event_scenarios, project.orchestration, ProjectUnverified, project.drawings)
+    return updated, _record_effect(patch.owner)
+end
+
 """Plan placement of one Julia-owned asset and its view projection without deriving topology."""
 function plan_equipment_placement(
     project::CanonicalProject,
@@ -102,6 +132,7 @@ function plan_equipment_placement(
     semantic_projection::ViewProjection,
     drawing_projection::DrawingProjection;
     record::Union{Nothing,CanonicalRecord} = nothing,
+    declaration::Union{Nothing,SemanticSchema} = nothing,
 )
     isempty(ports) && _semantic_fail(
         :equipment_without_ports,
@@ -120,6 +151,12 @@ function plan_equipment_placement(
         "drawing projection must explicitly name the semantic view projection",
     )
     commands = ProjectCommand[]
+    if !isnothing(declaration)
+        !isnothing(record) && record.schema == declaration.identity ||
+            _semantic_fail(:equipment_schema_mismatch, "The declaration must describe the placed record.")
+        push!(commands, _semantic_sld_command(action, 1, "schema",
+            EquipmentSchemaPatch(asset.identity.id, declaration, true)))
+    end
     if !isnothing(record)
         record.identity.id == asset.identity.id ||
             _semantic_fail(:equipment_record_identity_mismatch, "The equipment record must belong to the placed asset.")
@@ -161,7 +198,12 @@ function _editable_engineering_field(asset::CanonicalAsset, property::AssetPrope
         return (label = "Series resistance (Ω)", description = "series resistance",
             invalid = :invalid_series_resistance)
     end
-    if asset.asset_type == _series_rlc_type("asset.power_cable") &&
+    if asset.asset_type == _series_rlc_type("asset.ac_induction_motor") &&
+        property.path == FieldPath("nameplate.output") && value.quantity.unit == UnitId("W")
+        return (label = "Rated shaft output (W)", description = "rated shaft output", invalid = :invalid_motor_output)
+    end
+    if asset.asset_type in (_series_rlc_type("asset.power_cable"), _series_rlc_type("asset.ac_power_cable"),
+            _series_rlc_type("equipment.network.cable")) &&
         property.path == FieldPath("electrical.length") && value.quantity.unit == UnitId("m")
         return (label = "Cable length (m)", description = "cable length", invalid = :invalid_cable_length)
     end
@@ -172,7 +214,7 @@ function _plan_equipment_placement_replay(project::CanonicalProject, action::Pro
     replay = ProjectCommand[]
     for command in commands
         patch = command.patch
-        allowed = if patch isa Union{AddRecordPatch,RemoveRecordPatch,AddAssetPatch,RemoveAssetPatch}
+        allowed = if patch isa Union{EquipmentSchemaPatch,AddRecordPatch,RemoveRecordPatch,AddAssetPatch,RemoveAssetPatch}
             true
         elseif patch isa AddGraphElementPatch
             patch.element isa Union{SemanticPort,ViewProjection}
@@ -201,7 +243,7 @@ function _has_designator(project::CanonicalProject, owner::ProjectId)
 end
 
 function _plan_designator_edit(project::CanonicalProject, action::ProjectId,
-    owner::ProjectId, text::AbstractString)
+    owner::ProjectId, text::AbstractString; display_name::Bool = false)
     asset = canonical_asset(project, owner)
     _has_designator(project, owner) || _semantic_fail(:missing_designator,
         "This equipment has no editable designator.")
@@ -209,6 +251,15 @@ function _plan_designator_edit(project::CanonicalProject, action::ProjectId,
     1 <= ncodeunits(name) <= 64 && strip(name) == name && !any(iscntrl, name) &&
         !occursin('\\', name) || _semantic_fail(:invalid_designator,
             "Enter a single plain designator of up to 64 bytes without edge spaces.")
+    if display_name
+        previous = _field_by_name(project_record(project, owner), "display_name")
+        !isnothing(previous) && previous.value isa String ||
+            _semantic_fail(:missing_display_name, "This equipment does not declare a display name.")
+        previous.value == name && return nothing
+        command = _semantic_sld_command(action, 1, "display_name",
+            SetRecordFieldPatch(owner, CanonicalField("display_name", name)))
+        return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
+    end
     name == _circuit_device_name(project, asset) && return nothing
     any(other -> other.identity.id != owner &&
         lowercase(_circuit_device_name(project, other)) == lowercase(name),
@@ -242,7 +293,7 @@ end
 function _plan_engineering_field_replay(project::CanonicalProject, action::ProjectId, commands)
     length(commands) == 1 || _semantic_fail(:invalid_rating_history, "Expected one retained engineering edit.")
     patch = only(commands).patch
-    if patch isa SetRecordFieldPatch && patch.field.name == "name" && patch.field.value isa String
+    if patch isa SetRecordFieldPatch && patch.field.name in ("name", "display_name") && patch.field.value isa String
         canonical_asset(project, patch.owner)
         _has_designator(project, patch.owner) || _semantic_fail(:invalid_rating_history,
             "The retained designator has no equipment field.")

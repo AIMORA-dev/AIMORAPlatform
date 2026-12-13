@@ -19,6 +19,7 @@ end
 function _drafting_engineering_value(quantity)
     number, unit = quantity.value, quantity.unit.value
     number isa AIMORAProject.ExactDecimal || return string(number, " ", unit)
+    unit == "W" && return _engineering_decimal_text(number; shift = -3) * " kW"
     unit == "H" && return _engineering_decimal_text(number; shift = 3) * " mH"
     unit == "F" && return _engineering_decimal_text(number; shift = 6) * " µF"
     unit == "ohm" && return _engineering_decimal_text(number) * " Ω"
@@ -28,6 +29,10 @@ end
 function _drafting_rating_history_available(entries, asset_id)
     isempty(entries) && return false
     entry = last(entries)
+    if entry.kind == :transformer
+        return any(c -> c.patch isa Union{AIMORAProject.SetAssetCommonPropertyPatch,
+            AIMORAProject.UnsetAssetCommonPropertyPatch} && c.patch.owner.value == asset_id, entry.forward)
+    end
     return entry.kind == :rating && only(entry.forward).patch.owner.value == asset_id
 end
 
@@ -87,8 +92,15 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     editable_ratings = Set{String}()
     if session.inline_updates && AIMORAProject._has_designator(project, asset.identity.id)
         push!(editable_ratings, "asset.name")
+        display = _equipment_display_name(project, asset)
+        if !isnothing(display)
+            push!(general, ("asset.display_name", "Display name", display))
+            push!(editable_ratings, "asset.display_name")
+        end
     end
+    model = _transformer_model(asset)
     for property in asset.common
+        !isnothing(model) && startswith(string(property.path), "nameplate.") && continue
         value = property.value
         value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} || continue
         quantity = value.quantity
@@ -114,7 +126,7 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         else
             push!(editable_ratings, path)
             pushfirst!(ratings, (path, spec.label,
-                startswith(name, "electrical.") && scalar isa AIMORAProject.ExactDecimal ?
+                (startswith(name, "electrical.") || name == "nameplate.output") && scalar isa AIMORAProject.ExactDecimal ?
                     _engineering_decimal_text(scalar) : text))
         end
     end
@@ -126,13 +138,27 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         "provenance_audit" => [("asset.provenance", "Source", asset.provenance.citation)],
     )
     isempty(ratings) || (fields["ratings"] = ratings)
-    return _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings)
+    choices = Dict{String,Vector{_DraftingInspection.InspectionChoice}}()
+    tables = Dict{String,Any}()
+    if !isnothing(model)
+        _transformer_fields!(fields, choices, tables, editable_ratings, asset, model, session.inline_updates)
+    end
+    conventions = _drawing_convention_choices(asset)
+    if session.inline_updates && length(conventions) > 1
+        key = "drawing.convention"
+        push!(fields["drawing_view"], (key, "Symbol for this session", get(session.symbol_conventions, asset_id, "detail")))
+        choices[key] = conventions
+        push!(editable_ratings, key)
+    end
+    document = _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings; choices, tables)
+    haskey(choices, "model.id") && (document["model_options"] = _transformer_previews())
+    return document
 end
 
-function _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings)
+function _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings; choices = Dict(), tables = Dict())
     asset_id, projection_id = identity["asset_id"], identity["projection_id"]
     sections = _DraftingInspection.InspectionSection[]
-    values = Dict{String,String}()
+    values = Dict{String,Any}()
     for section in _DraftingInspection.INSPECTION_SECTION_IDS
         title = uppercasefirst(replace(section, '_' => ' '))
         entries = get(fields, section, nothing)
@@ -140,13 +166,16 @@ function _drafting_inspection_sections(session, identity, equipment_class, field
             push!(sections, _DraftingInspection.InspectionSection(; id = section, title,
                 available = false, unavailable_reason = "This drawing does not provide an inspection adapter for this section."))
         else
-            definitions = [_DraftingInspection.InspectionField(; path, label, kind = :text,
+            definitions = [_DraftingInspection.InspectionField(; path, label,
+                kind = haskey(tables, path) ? :table : haskey(choices, path) ? :choice : :text,
+                choices = get(choices, path, _DraftingInspection.InspectionChoice[]),
                 read_only = !(path in editable_ratings))
                 for (path, label, _) in entries]
             merge!(values, Dict(path => value for (path, _, value) in entries))
             push!(sections, _DraftingInspection.InspectionSection(; id = section, title, fields = definitions))
         end
     end
+    merge!(values, tables)
     schema = _DraftingInspection.InspectionSchema(; equipment_class, sections)
     target = _DraftingInspection.InspectionIdentity(; project_id = identity["project_id"],
         asset_id, projection_id, view_id = session.view.value,
@@ -167,6 +196,54 @@ function _drafting_rating_asset_is_visible(session::DraftingSession, asset_id)
         projection.semantic_owner.value == asset_id, project.graphs.view_projections)
 end
 
+const _SYMBOL_CONVENTIONS = AIMORACatalogs.equipment_symbol_conventions()
+
+function _drawing_convention_choices(asset)
+    choice = _DraftingInspection.InspectionChoice
+    options = [choice(; value = "detail", label = "AIMORA original")]
+    id = _drafting_projection_symbol_id(asset, nothing)
+    for (key, mapping) in sort!(collect(_SYMBOL_CONVENTIONS); by = first)
+        reference = get(mapping["references"], id, nothing)
+        isnothing(reference) && continue
+        symbol = _DRAFTING_SYMBOL_LIBRARY.symbols[id]
+        haskey(symbol.variants, (symbol.default_state, key)) || continue
+        push!(options, choice(; value = key, label = mapping["edition"] * " · " * reference))
+    end
+    return options
+end
+
+function _set_drawing_convention!(session, request, edit)
+    project = session.revision.project
+    owner = request["asset_id"]
+    asset = AIMORAProject.canonical_asset(project, AIMORAProject.ProjectId(owner))
+    options = _drawing_convention_choices(asset)
+    selected = edit["value"]
+    length(options) > 1 && isempty(get(edit, "display_unit", "")) &&
+        any(option -> option.value == selected, options) || throw(ServiceError(
+            "INSPECTOR_EDIT_UNAVAILABLE", "Choose a listed symbol convention for this equipment."))
+    preferences = copy(session.symbol_conventions)
+    if selected == "detail"
+        delete!(preferences, owner)
+    else
+        preferences[owner] = selected
+    end
+    length(preferences) <= session.limits.max_semantic_ids ||
+        throw(ServiceError("RESOURCE_TOO_LARGE", "Too many symbol preferences for this session."))
+    views = Set(p.identity.id for p in project.graphs.view_projections if p.semantic_owner.value == owner)
+    affected = sort!(unique([d.view.value for d in project.drawings.projections if d.semantic_projection in views]))
+    result = merge(_drafting_study_description(project), Dict{String,Any}(
+        "status" => "accepted", "base_revision" => request["base_revision"],
+        "revision" => string(session.revision_number), "issues" => Any[],
+        "affected_model_paths" => String[], "affected_view_ids" => affected,
+        "invalidated_result_ids" => String[], "drawing_revision" => drafting_revision(session),
+        "project_id" => request["project_id"], "modified" => session.revision.resolved_hash != session.saved_resolved_hash,
+        "can_undo" => !isempty(session.history.undo), "can_redo" => !isempty(session.history.redo),
+        "drawing_scene" => _drafting_scene(project, session.view, session.limits; conventions = preferences)))
+    _bounded_drafting_response(session, result)
+    session.symbol_conventions = preferences
+    return result
+end
+
 function _drafting_inspection_edit(session::DraftingSession, request, operation)
     revision = string(session.revision_number)
     request["base_revision"] == revision || return Dict{String,Any}(
@@ -182,18 +259,23 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
     owners = String[]
     if operation == "inspector.change_rating"
         edits = request["edits"]
-        length(edits) == 1 || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
-            "Edit one declared engineering value at a time."))
-        edit = only(edits)
-        rename = edit["path"] == "asset.name"
-        (rename || startswith(edit["path"], "rating.")) && edit["value"] isa AbstractString &&
-            isempty(get(edit, "display_unit", "")) || throw(ServiceError(
-                "INSPECTOR_EDIT_UNAVAILABLE", "Use the declared engineering value in its fixed unit."))
-        if rename
-            attributes["designator"] = edit["value"]
+        if !isempty(edits) && all(e -> e["path"] == "model.id" || startswith(e["path"], "nameplate."), edits)
+            attributes["model_inputs"] = edits
         else
-            attributes["rating"] = edit["value"]
-            attributes["field"] = chop(edit["path"]; head = length("rating."), tail = 0)
+            length(edits) == 1 || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
+                "Edit one declared engineering value at a time."))
+            edit = only(edits)
+            edit["path"] == "drawing.convention" && return _set_drawing_convention!(session, request, edit)
+            rename = edit["path"] in ("asset.name", "asset.display_name")
+            (rename || startswith(edit["path"], "rating.")) && edit["value"] isa AbstractString &&
+                isempty(get(edit, "display_unit", "")) || throw(ServiceError(
+                    "INSPECTOR_EDIT_UNAVAILABLE", "Use the declared engineering value in its fixed unit."))
+            if rename
+                attributes[edit["path"] == "asset.name" ? "designator" : "display_name"] = edit["value"]
+            else
+                attributes["rating"] = edit["value"]
+                attributes["field"] = chop(edit["path"]; head = length("rating."), tail = 0)
+            end
         end
         push!(owners, asset_id)
     else
@@ -209,10 +291,15 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
         return Dict{String,Any}("status" => updated["status"], "base_revision" => revision,
             "revision" => string(session.revision_number), "issues" => updated["issues"])
     end
-    return merge(_drafting_study_description(session.revision.project), Dict{String,Any}(
+    project = session.revision.project
+    affected = Set(view.identity.id for view in project.graphs.view_projections
+        if view.semantic_owner.value == asset_id)
+    views = sort!(unique([drawing.view.value for drawing in project.drawings.projections
+        if drawing.semantic_projection in affected]))
+    return merge(_drafting_study_description(project), Dict{String,Any}(
         "status" => "accepted", "base_revision" => revision,
         "revision" => string(session.revision_number), "issues" => updated["issues"],
-        "affected_model_paths" => [asset_id], "affected_view_ids" => [session.view.value],
+        "affected_model_paths" => [asset_id], "affected_view_ids" => views,
         "invalidated_result_ids" => String[],
         "drawing_revision" => updated["revision"], "project_id" => request["project_id"],
         "modified" => updated["modified"], "can_undo" => updated["can_undo"], "can_redo" => updated["can_redo"],

@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+module IndustrialPlacementTests
+using AIMORAProject, AIMORAService, Test
+
+const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORACases",
+    "examples", "core", "industrial_feeder", "pump_station.aimora.yaml")
+
+@testset "AC equipment family selection and rotated terminal placement on both models" begin
+    mktempdir() do root
+        path = cp(example, joinpath(root, "station.aimora.yaml"))
+        chmod(path, 0o600)
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint = joinpath(root, "test.sock"),
+            session_token = repeat("a",64), allowed_roots = [root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:req)),method,args).result
+        initial = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        pid = initial["project_id"]
+        revision = Ref(initial["revision"])
+        function edit(op, ids=String[], points=[]; attrs=Dict())
+            result = send("semantic.commit", Dict("project_id"=>pid, "base_revision"=>revision[],
+                "transaction_id"=>string(gensym(:op)), "operation"=>op, "semantic_ids"=>ids,
+                "points"=>points, "attributes"=>attrs))
+            @test result["status"] == "accepted"
+            revision[] = result["revision"]
+            return result
+        end
+        catalog(symbol) = "aimora://catalog/system/$symbol@1.0.0"
+        family = catalog("transformer.two_winding")
+        for view in ("model.overview", "model.panel")
+            opened = view == "model.overview" ? initial : edit("view.switch"; attrs=Dict("view_id"=>view))
+            library = opened["equipment_library"]
+            @test all(library[catalog(id)]["available"] for id in ("power.busbar","switching.circuit_breaker",
+                "network.cable","transformer.two_winding","machine.induction_motor","load.static"))
+            @test !library[catalog("network.overhead_line")]["available"]
+            models = library[family]["models"]
+            @test length(models) == 3
+            @test first(models)["id"] == "transformer.two_winding"
+            model = only(filter(m -> "3w" in m["aliases"], models))
+            @test Set(model["terminals"]) == Set(["primary","secondary","tertiary"])
+            attrs = Dict{String,Any}("catalog_id"=>family, "model_id"=>model["id"],
+                "model_version"=>model["version"], "rotation"=>90, "snap_terminal"=>true)
+            place() = edit("equipment.place", [family], [[25,100]]; attrs)
+            @test_throws ServiceError place()
+            @test "nameplate.loading" in model["after_placement"]
+            attrs["model_inputs"] = Dict{String,Any}("nameplate.tertiary.voltage"=>"0.23",
+                "nameplate.tertiary.rating"=>"0.1", "nameplate.loading"=>[Dict("row_id"=>"load-1")])
+            @test_throws ServiceError place()
+            table = [Dict("row_id"=>"load-1","primary"=>"0.63","secondary"=>"0.53","tertiary"=>"0.1")]
+            attrs["model_inputs"]["nameplate.loading"] = table
+            placed = place()
+            ids = Set(row["owner_id"] for row in opened["equipment"])
+            row = only(filter(row -> !(row["owner_id"] in ids), placed["equipment"]))
+            symbol = only(filter(item -> item["owner_id"] == row["owner_id"],
+                placed["drawing_scene"]["symbol_instances"]))
+            document = send("inspector.describe", Dict("project_id"=>pid, "view_id"=>view,
+                "asset_id"=>row["owner_id"], "projection_id"=>symbol["projection_id"]))
+            @test document["values"]["nameplate.loading"]["value"] == table
+            @test document["values"]["model.definition_sha256"]["value"] == model["definition_sha256"]
+            pins = symbol["electrical_ports"]
+            @test length(pins) == 3
+            @test all(pin["open"] for pin in pins)
+            @test only(filter(pin -> endswith(pin["id"], ".primary"), pins))["point"] == [25,100]
+            @test edit("edit.undo")["drawing_scene"] == opened["drawing_scene"]
+            @test edit("edit.redo")["drawing_scene"] == placed["drawing_scene"]
+        end
+        # Reuse the outgoing terminal on spare Q35. The bus stroke itself is not a terminal.
+        panel = edit("modify.erase", ["text.panel.spare"])
+        function place_asset(previous, symbol, point, angle)
+            family = catalog(symbol)
+            response = edit("equipment.place", [family], [point];
+                attrs=Dict("catalog_id"=>family, "rotation"=>angle))
+            used = Set(row["owner_id"] for row in previous["equipment"])
+            added = only(row for row in response["equipment"] if !(row["owner_id"] in used))
+            return response, added["owner_id"]
+        end
+        with_motor, motor = place_asset(panel, "machine.induction_motor", [150,340], 0)
+        @test any(row -> row["owner_id"] == motor, with_motor["equipment"])
+        @test edit("edit.undo")["drawing_scene"] == panel["drawing_scene"]
+        stage, breaker = place_asset(panel, "switching.circuit_breaker", [420,500], 180)
+        stage, cable = place_asset(stage, "network.cable", [280,500], 180)
+        stage, load = place_asset(stage, "load.static", [130,500], 270)
+        function terminal(response, owner, role)
+            item = only(s for s in response["drawing_scene"]["symbol_instances"] if s["owner_id"] == owner)
+            return only(t for t in item["electrical_ports"] if t["id"] == owner * "." * role)
+        end
+        pairs = [(("asset.q35","outgoing"), (breaker,"incoming")),
+            ((breaker,"outgoing"), (cable,"from")), ((cable,"to"), (load,"supply"))]
+        for (i, pair) in enumerate(pairs)
+            pins = [terminal(stage, endpoint...) for endpoint in pair]
+            @test all(p -> p["open"], pins)
+            points = [p["point"] for p in pins]
+            i == 1 && insert!(points, 2, [575,500])
+            stage = edit("conductor.connect", [p["id"] for p in pins], points)
+        end
+        function check_leads(response)
+            nodes = String[]
+            for pair in pairs
+                routes = [begin
+                    pin = terminal(response, endpoint...)
+                    @test !pin["open"]
+                    only(row for row in response["drawing_scene"]["items"] if
+                        haskey(row, "electrical_node") && first(row["points"]) == pin["point"])
+                end for endpoint in pair]
+                @test first(routes)["electrical_node"] == last(routes)["electrical_node"]
+                push!(nodes, first(routes)["electrical_node"])
+            end
+            @test allunique(nodes)
+            return nodes
+        end
+        nodes = check_leads(stage)
+        moved = edit("modify.move", [cable], [[280,500],[300,500]])
+        @test check_leads(moved) == nodes
+        rotated = edit("modify.rotate_quarter", [cable], [[300,500]])
+        @test check_leads(rotated) == nodes
+        @test edit("edit.undo")["drawing_scene"] == moved["drawing_scene"]
+        @test edit("edit.redo")["drawing_scene"] == rotated["drawing_scene"]
+        @test edit("edit.undo")["drawing_scene"] == moved["drawing_scene"]
+        function pages()
+            sheets = send("project.describe", Dict("project_id"=>pid, "base_revision"=>revision[],
+                "sheet_range"=>Dict("first"=>1, "last"=>2)))["pages"]
+            @test length(sheets) == 2
+            scenes = [only(p["scene"]["paper"]["viewports"])["model"] for p in sheets]
+            for scene in scenes
+                @test count(s -> s["owner_id"] == "asset.w21", scene["symbol_instances"]) == 1
+                @test any(i -> get(i,"text","") == "85 m", scene["items"])
+            end
+            @test check_leads(Dict("drawing_scene"=>last(scenes))) == nodes
+            return scenes
+        end
+        issued = pages()
+        @test send("project.save", Dict("project_id"=>pid, "base_revision"=>revision[]))["saved"]
+        send("project.close", Dict("project_id"=>pid))
+        reopened = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        pid = reopened["project_id"]
+        revision[] = reopened["revision"]
+        @test pages() == issued
+        @test check_leads(edit("view.switch"; attrs=Dict("view_id"=>"model.panel"))) == nodes
+        send("project.close", Dict("project_id"=>pid))
+        project = open_project(path).value.project
+        connections = Dict(c.port.value=>c.node.value for c in project.graphs.physical_connections)
+        for (pair, node) in zip(pairs, nodes), endpoint in pair
+            @test connections[join(endpoint, ".")] == node
+        end
+        @test connections["asset.w21.from"] == "node.feed"
+        @test connections["asset.w21.to"] == "node.panel"
+        for (owner, metres) in (("asset.w21",85), (cable,100))
+            quantity = only(canonical_asset(project, ProjectId(owner)).common).value.quantity
+            @test quantity.unit == UnitId("m")
+            @test AIMORAProject.exact_rational(quantity.value) == ExactRational(metres)
+        end
+        @test count(a -> any(p -> string(p.path) == "model.id" && p.value == "transformer.three_winding",
+            a.common), project.asset_library.assets) == 2
+    end
+end
+end

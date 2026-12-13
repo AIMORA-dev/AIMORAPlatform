@@ -44,7 +44,8 @@ include("semantic_symbol_fixture.jl")
             )).result
         end
         for (symbol_id, guidance) in (("power.busbar", "new compact circuit drawing"),
-                ("transformer.two_winding", "canonical equipment"))
+                ("transformer.two_winding", "three-phase AC schematic"),
+                ("measurement.current_transformer", "canonical equipment"))
             catalogue_id = "aimora://catalog/system/$symbol_id@1.0.0"
             @test !opened["equipment_library"][catalogue_id]["available"]
             placement_error = try

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 const _DraftingProject = AIMORAProject
 const _AUTHORING_SPECIFICATIONS = Dict(spec.id => spec for spec in AIMORACatalogs.EQUIPMENT_AUTHORING)
+const _AC_SPECIFICATIONS = Dict(spec.id => spec for spec in AIMORACatalogs.THREE_PHASE_AUTHORING)
+const _PLACEMENT_TYPES = Set(_DraftingProject._series_rlc_type(spec.model)
+    for spec in (AIMORACatalogs.EQUIPMENT_AUTHORING..., AIMORACatalogs.THREE_PHASE_AUTHORING...))
 const _COMPACT_PLACEMENT_GUIDANCE =
     "Create a new compact circuit drawing to place this equipment with its typed terminals."
 const _AUTHORING_NAMESPACE_UUID = UUID("1867e578-e373-4a38-a813-9703fe6c30ba")
@@ -13,9 +16,8 @@ _authoring_type(name) = _DraftingProject._series_rlc_type(name)
 _authoring_schema(name) = _DraftingProject.SemanticSchemaIdentity(
     uuid5(_AUTHORING_NAMESPACE_UUID, name), _DraftingProject.NamespaceId("aimora"),
     _DraftingProject.ProjectId(name), v"1.0.0")
-_authoring_digest(spec) = _DraftingProject.ContentDigest(bytes2hex(SHA.sha256(join(
-    (spec.id, spec.model, spec.symbol, spec.prefix, spec.terminals...,
-     (join(parameter, ":") for parameter in spec.parameters)...), "\n"))))
+_authoring_digest(spec) = _DraftingProject.ContentDigest(bytes2hex(SHA.sha256(
+    AIMORACatalogs.authoring_signature(spec))))
 
 function _authoring_value(text, unit)
     orientation = unit == "V" ? _DraftingProject.OrientationInstantaneous : _DraftingProject.OrientationScalar
@@ -41,7 +43,8 @@ function _new_circuit_drawing(metadata, registry)
         terminals = [project.SchemaField("terminal_" * role, project.SchemaString; required = true)
             for role in spec.terminals]
         registry = project.register_schema(registry, project.SemanticSchema(
-            _authoring_schema(spec.model), vcat(base_fields, terminals), source))
+            _authoring_schema(spec.model), vcat(base_fields, terminals,
+                [project.SchemaField("display_name", project.SchemaString)]), source))
     end
     study_schema = _authoring_schema(project._SERIES_RLC_STUDY)
     time = project.QuantityConstraint(project.lookup_unit(units, project.UnitId("s")).dimension,
@@ -60,27 +63,81 @@ function _new_circuit_drawing(metadata, registry)
     return project.new_drawing_project(metadata, registry, units; semantic_view = view, records)
 end
 
+function _three_phase_drawing(current, view)
+    project = _DraftingProject
+    isnothing(view.semantic_view) && return false
+    any(ns -> ns.namespace == project.NamespaceId("aimora") && ns.owner_uuid == _AUTHORING_NAMESPACE_UUID,
+        current.registry.namespaces) || return false
+    any(record -> record.identity.id == view.semantic_view &&
+        record.schema == _authoring_schema("view.schematic"), current.records) || return false
+    domain = project.electrical_ac_domain()
+    carrier = project.CarrierIdentity(domain, project.ProjectId("carrier.three_phase"))
+    ports = current.graphs.ports
+    return !isempty(ports) && all(port -> port.domain == domain &&
+        length(port.carriers) == 1 && only(port.carriers) == carrier, ports)
+end
+
+function _placement_reason(session, current, view, layer, id, ac)
+    project = _DraftingProject
+    view.space == project.DrawingPaperSpace && return "Switch to an editable model before placing equipment."
+    !layer.visible && return "Show layer $(layer.name) before placing equipment."
+    any(lock -> lock.owner == layer.identity.id && project.DrawingContentLock in lock.aspects,
+        current.drawings.locks) && return "Unlock the content of layer $(layer.name) before placing equipment."
+    spec = get(ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS, id, nothing)
+    if isnothing(spec)
+        endswith(id, "/network.overhead_line@1.0.0") &&
+            return "An overhead line needs a line model. Use Electrical connection only for a plain conductor."
+        ac && haskey(_AUTHORING_SPECIFICATIONS, id) &&
+            return "This circuit item uses DC terminals. Choose three-phase AC equipment for this model."
+        haskey(_AC_SPECIFICATIONS, id) &&
+            return "Open a three-phase AC schematic to place this canonical equipment with typed terminals."
+        return "No canonical equipment placement with typed terminals. Choose an available item."
+    end
+    session.inline_updates && !isnothing(view.semantic_view) || return _COMPACT_PLACEMENT_GUIDANCE
+    ac || any(item -> item.identity == _authoring_schema(spec.model), current.registry.schemas) ||
+        return _COMPACT_PLACEMENT_GUIDANCE
+    return ""
+end
+
+function _equipment_display_name(current, asset)
+    field = _DraftingProject._field_by_name(_DraftingProject.project_record(current, asset.identity.id), "display_name")
+    return isnothing(field) || !(field.value isa String) ? nothing : field.value
+end
+
 function _drafting_equipment_placement(session::DraftingSession, action, request, points)
     attrs = request["attributes"]
     entry = _required_string(attrs, "catalog_id"; maximum_bytes = 1024)
     request["semantic_ids"] == [entry] && get(attrs, "assembly", false) isa Bool && length(points) == 1 ||
         throw(ServiceError("INVALID_REQUEST", "Choose one catalogue entry and its location."))
-    spec = get(_AUTHORING_SPECIFICATIONS, entry, nothing)
-    if isnothing(spec) || get(attrs, "assembly", false)
-        throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
-            "This drafting session cannot place catalogue equipment or assemblies. Placement requires canonical equipment and typed terminals."))
-    end
     project = _DraftingProject
     current = session.revision.project
     view = project.drawing_record(current.drawings, session.view)
+    layer = project.drawing_record(current.drawings, session.layer)
+    ac = _three_phase_drawing(current, view)
+    reason = _placement_reason(session, current, view, layer, entry, ac)
+    isempty(reason) || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE", reason))
+    get(attrs, "assembly", false) && throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
+        "Choose individual equipment with typed terminals."))
+    spec = (ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS)[entry]
+    model = nothing
+    if spec.symbol == _TWO_WINDING
+        model = get(_TRANSFORMER_MODELS, get(attrs, "model_id", _TWO_WINDING), nothing)
+        !isnothing(model) && model["catalog"] == entry &&
+            get(attrs, "model_version", model["version"]) == model["version"] ||
+            _transformer_error("Select a model and version from this equipment family.")
+    elseif any(key -> haskey(attrs, key), ("model_id", "model_version", "model_inputs"))
+        throw(ServiceError("INVALID_REQUEST", "This family does not expose a Model selector."))
+    end
+    symbol_id = isnothing(model) ? spec.symbol : model["symbol"]
+    roles = isnothing(model) ? spec.terminals : model["terminals"]
     schema = _authoring_schema(spec.model)
-    session.inline_updates && !isnothing(view.semantic_view) &&
-        any(item -> item.identity == schema, current.registry.schemas) ||
-        throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE", _COMPACT_PLACEMENT_GUIDANCE))
+    angle = get(attrs, "rotation", 0)
+    angle isa Integer && !(angle isa Bool) && angle in (0, 90, 180, 270) ||
+        throw(ServiceError("INVALID_REQUEST", "Choose a quarter turn for placement."))
     source = _AUTHORING_PROVENANCE
     identity(suffix) = project.ObjectIdentity(project.ProjectId(action.value * "." * suffix))
     owner = identity("asset")
-    used = Set(project._circuit_device_name(current, asset) for asset in current.asset_library.assets)
+    used = Set(uppercase(project._circuit_device_name(current, asset)) for asset in current.asset_library.assets)
     index = 1
     while spec.prefix * string(index) in used
         index += 1
@@ -89,52 +146,83 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     terminal_id(role) = project.ProjectId(owner.id.value * "." * role)
     fields = [project.CanonicalField("id", owner.id.value), project.CanonicalField("name", designator)]
     append!(fields, [project.CanonicalField("terminal_" * role, terminal_id(role).value)
-        for role in spec.terminals])
+        for role in roles if role in spec.terminals])
+    declaration = nothing
+    existing = findfirst(item -> item.identity == schema, current.registry.schemas)
+    if isnothing(existing) || any(field -> field.name == "display_name", current.registry.schemas[existing].fields)
+        push!(fields, project.CanonicalField("display_name", spec.label))
+    end
+    if isnothing(existing)
+        declaration = project.SemanticSchema(schema,
+            [project.SchemaField(field.name, project.SchemaString; required = true) for field in fields], source)
+    end
     record = project.CanonicalRecord(owner, schema, fields, source)
     binding = project.CatalogBinding(project.ProjectReference(project.ReferenceCatalog, project.GlobalId(entry)),
         v"1.0.0", _authoring_digest(spec), source)
     properties = project.AssetProperty[project.AssetProperty(project.FieldPath("electrical." * name),
         _authoring_value(value, unit), source) for (name, value, unit) in spec.parameters]
+    if !isnothing(model)
+        inputs = get(attrs, "model_inputs", Dict{String,Any}())
+        inputs isa AbstractDict && all(kv -> first(kv) isa String &&
+            (first(kv) == "nameplate.loading" ? last(kv) isa AbstractVector : last(kv) isa AbstractString), inputs) ||
+            _transformer_error("Use text for scalar inputs and a row table for winding loads.")
+        desired = Dict(string(prop.path) => prop for prop in _transformer_properties(model, source))
+        _transformer_inputs!(desired, inputs, model, model)
+        append!(properties, [desired[key] for key in sort!(collect(keys(desired)))])
+    end
     asset = project.CanonicalAsset(owner, _authoring_type(spec.model), properties,
         project.StudyRealization[], source; catalog = binding)
-    domain = project.electrical_dc_domain()
-    carrier = project.CarrierIdentity(domain, project.ProjectId("carrier.circuit"))
+    domain = ac ? project.electrical_ac_domain() : project.electrical_dc_domain()
+    carrier = project.CarrierIdentity(domain, project.ProjectId(ac ? "carrier.three_phase" : "carrier.circuit"))
     ports = [project.SemanticPort(project.ObjectIdentity(terminal_id(role)),
-        owner.id, domain, project.PortBidirectional, [carrier], source) for role in spec.terminals]
+        owner.id, domain, project.PortBidirectional, [carrier], source) for role in roles]
     semantic = project.ViewProjection(identity("projection"), view.semantic_view, owner.id, source)
+    position = only(points)
+    snap = get(attrs, "snap_terminal", false)
+    snap isa Bool || throw(ServiceError("INVALID_REQUEST", "Terminal snap must be boolean."))
+    if snap
+        anchor = AIMORASymbols.symbol_terminal_anchor(_DRAFTING_SYMBOL_LIBRARY.symbols[symbol_id],
+            first(spec.terminals); rotation_degrees = angle, scale = 1//1)
+        function aligned(value, offset)
+            number = project.exact_rational(value)
+            return number.numerator // number.denominator - offset.value
+        end
+        position = project.DrawingCoordinate(aligned(position.x, anchor.position.x), aligned(position.y, anchor.position.y))
+    end
     drawing = project.DrawingProjection(identity("drawing"), session.view, semantic.identity.id,
-        session.layer, only(points), project.parse_exact_decimal("0"), project.parse_exact_decimal("1"), source;
-        terminal_bindings = [project.DrawingTerminalBinding(port.identity.id, spec.symbol, role)
-            for (port, role) in zip(ports, spec.terminals)])
-    return project.plan_equipment_placement(current, action, asset, ports, semantic, drawing; record)
+        session.layer, position, project.parse_exact_decimal(string(angle)), project.parse_exact_decimal("1"), source;
+        terminal_bindings = [project.DrawingTerminalBinding(port.identity.id, symbol_id, role)
+            for (port, role) in zip(ports, roles)])
+    return project.plan_equipment_placement(current, action, asset, ports, semantic, drawing; record, declaration)
 end
 
 function _drafting_equipment_library(session::DraftingSession; view_id = session.view,
     current = session.revision.project)
     view = AIMORAProject.drawing_record(current.drawings, view_id)
     layer = AIMORAProject.drawing_record(current.drawings, session.layer)
+    ac = _three_phase_drawing(current, view)
     previews = Dict{String,Any}()
     for entry in AIMORACatalogs.native_equipment_library_document(; authoring = true)["entries"]
         id = entry["id"]
-        spec = get(_AUTHORING_SPECIFICATIONS, id, nothing)
-        available = layer.visible && session.inline_updates && !isnothing(view.semantic_view) && !isnothing(spec) &&
-            any(item -> item.identity == _authoring_schema(spec.model), current.registry.schemas)
-        reason = available ? "" : isnothing(spec) ?
-            "Canonical placement is unavailable for this equipment model." :
-            view.space == AIMORAProject.DrawingPaperSpace ?
-            "Switch to model space to place circuit equipment." :
-            !layer.visible ? "Show layer $(layer.name) before placing equipment." :
-            _COMPACT_PLACEMENT_GUIDANCE
-        row = Dict{String,Any}("available" => available, "reason" => reason)
-        symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, entry["symbol_id"], nothing)
-        if !isnothing(symbol)
-            geometry, _ = _drawing_symbol_geometry(symbol, symbol.default_state, "detail", UInt64(1))
-            bounds = symbol.bounds
-            row["geometry"] = geometry["primitives"]
-            row["bounds"] = Float64[point.x.value for point in (bounds.minimum, bounds.maximum)]
-            append!(row["bounds"], Float64[point.y.value for point in (bounds.minimum, bounds.maximum)])
+        reason = _placement_reason(session, current, view, layer, id, ac)
+        row = Dict{String,Any}("available" => isempty(reason), "reason" => reason)
+        _equipment_preview!(row, entry["symbol_id"])
+        if ac && id == _TRANSFORMER_MODELS[_TWO_WINDING]["catalog"]
+            row["models"] = _transformer_previews()
         end
         previews[id] = row
     end
     return previews
+end
+
+function _equipment_preview!(row, symbol_id)
+    symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
+    if !isnothing(symbol)
+        geometry, _ = _drawing_symbol_geometry(symbol, symbol.default_state, "detail", UInt64(1))
+        bounds = symbol.bounds
+        row["geometry"] = geometry["primitives"]
+        row["bounds"] = Float64[point.x.value for point in (bounds.minimum, bounds.maximum)]
+        append!(row["bounds"], Float64[point.y.value for point in (bounds.minimum, bounds.maximum)])
+    end
+    return row
 end

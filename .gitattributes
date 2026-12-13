@@ -1,0 +1,2 @@
+# The symbol registry verifies the exact bytes on disk.
+AIMORASymbols/symbols/*.toml text eol=lf

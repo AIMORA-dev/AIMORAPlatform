@@ -21,13 +21,14 @@ mutable struct DraftingSession
     inline_updates::Bool
     saved_resolved_hash::AIMORAProject.ContentDigest
     revision_number::UInt64
+    symbol_conventions::Dict{String,String}
 end
 
 DraftingSession(revision::AIMORAProject.ProjectRevision, view::AIMORAProject.ProjectId,
     layer::AIMORAProject.ProjectId, limits::ServiceLimits, saved_revision::String;
     inline_updates::Bool = false) =
     DraftingSession(revision, view, layer, limits, saved_revision, DraftingHistory(),
-        inline_updates, revision.resolved_hash, UInt64(1))
+        inline_updates, revision.resolved_hash, UInt64(1), Dict{String,String}())
 
 include("drafting_inspection.jl")
 
@@ -110,15 +111,20 @@ function _drafting_projection_symbol_id(asset, node)
     isnothing(binding) && return get(_DRAFTING_MODEL_SYMBOLS, asset.asset_type, nothing)
     target = binding.catalog.target
     target isa AIMORAProject.GlobalReferenceTarget || return nothing
-    authored = get(_AUTHORING_SPECIFICATIONS, target.id.uri, nothing)
+    authored = get(_AC_SPECIFICATIONS, target.id.uri, nothing)
+    if isnothing(authored) || asset.asset_type != _authoring_type(authored.model)
+        authored = get(_AUTHORING_SPECIFICATIONS, target.id.uri, nothing)
+    end
     if !isnothing(authored) && binding.version == v"1.0.0" &&
         binding.content_hash == _authoring_digest(authored) && asset.asset_type == _authoring_type(authored.model)
-        return authored.symbol
+        return authored.symbol == _TWO_WINDING ? _transformer_model(asset)["symbol"] : authored.symbol
     end
     binding.version == v"1.0.0" &&
         binding.content_hash.sha256 == _DRAFTING_EQUIPMENT_CATALOG_HASH &&
         endswith(target.id.uri, "@" * string(binding.version)) || return nothing
-    return get(_DRAFTING_EQUIPMENT_SYMBOLS, target.id.uri, nothing)
+    symbol = get(_DRAFTING_EQUIPMENT_SYMBOLS, target.id.uri, nothing)
+    return symbol == _TWO_WINDING && asset.asset_type in _TRANSFORMER_TYPES ?
+        _transformer_model(asset)["symbol"] : symbol
 end
 
 function _drafting_projection_terminal_offsets(project, projection)
@@ -347,6 +353,7 @@ function _sheet_equipment_bindings(project, document, limits; plotting = false)
 end
 
 function _drafting_scene(project, view_id, limits; layer_filter = nothing, plotting = false,
+    conventions = Dict{String,String}(),
     point_count = Ref(0), port_count = Ref(0))
     items = Any[]
     styles = Dict(style.identity.id => style for style in project.drawings.styles)
@@ -739,7 +746,8 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         elseif !isnothing(asset) && label.bound_field == "nameplate"
             record = AIMORAProject.project_record(project, label.bound_owner)
             field = findfirst(item -> item.name == "nameplate" && item.value isa String, record.fields)
-            isnothing(field) ? label.text : record.fields[field].value
+            plate = asset.asset_type in _TRANSFORMER_TYPES ? _transformer_nameplate(asset) : ""
+            !isempty(plate) ? plate : isnothing(field) ? label.text : record.fields[field].value
         elseif !isnothing(asset) && label.bound_field == "electrical_values"
             _drafting_equipment_caption(label.text, asset; electrical_only = true)
         else
@@ -769,7 +777,9 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             continue
         end
         state = symbol.default_state
-        level_of_detail = "detail"
+        level_of_detail = get(conventions, owner_id.value, "detail")
+        haskey(symbol.variants, (state, level_of_detail)) || throw(ServiceError(
+            "INVALID_PROJECT", "The selected graphic convention has no matching symbol variant."))
         geometry_signature = join((symbol.id, symbol.canonical_hash, state, level_of_detail), "\0")
         geometry_key = get(symbol_geometry_ids, geometry_signature, UInt64(0))
         if geometry_key == 0
@@ -815,9 +825,18 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         end
         asset = get(semantic_assets, owner_id, nothing)
         if !isnothing(asset) && !isnothing(asset.catalog) &&
-            any(spec -> asset.asset_type == _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS))
+            asset.asset_type in _PLACEMENT_TYPES
             designator = AIMORAProject._circuit_device_name(project, asset)
             caption = _drafting_equipment_caption(designator, asset)
+            if asset.asset_type in _TRANSFORMER_TYPES
+                plate = _transformer_nameplate(asset)
+                caption = isempty(plate) ? designator : designator * " · " * plate
+            end
+            display = _equipment_display_name(project, asset)
+            if !isnothing(display) && !any(spec -> spec.label == display && asset.asset_type == _authoring_type(spec.model),
+                    (AIMORACatalogs.EQUIPMENT_AUTHORING..., AIMORACatalogs.THREE_PHASE_AUTHORING...))
+                caption *= " · " * display
+            end
             x, y = display_point(projection.position)
             horizontal = iszero(mod(rotation.numerator, 180))
             below = horizontal && symbol.id in ("passive.resistor", "passive.inductor",
@@ -825,7 +844,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             offset = below ? (-18, 19) : (14, 4)
             if symbol.id == "switching.circuit_breaker"
                 caption *= " · OPEN · visual only"
-            elseif symbol.id in ("load.static", "power.busbar")
+            elseif symbol.id in ("load.static", "power.busbar", "machine.induction_motor", "transformer.two_winding", "transformer.three_winding")
                 caption *= " · visual only"
             end
             label_id = AIMORAProject.ProjectId(projection.identity.id.value * ".value_label")
@@ -859,7 +878,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         window.sheet == sheet.identity.id || continue
         corner, width, height = AIMORAProject.drawing_viewport_frame(sheet, window)
         model = _drafting_scene(project, window.view, limits; layer_filter = window.visible_layers,
-            plotting, point_count, port_count)
+            plotting, point_count, port_count, conventions)
         total += 1 + length(model["items"]) + length(model["symbol_instances"]) +
             length(model["unsupported_owner_ids"])
         total <= limits.max_semantic_ids || throw(ServiceError("RESOURCE_TOO_LARGE",
@@ -984,7 +1003,7 @@ function _model_plot_description(session, parameters, revision)
     _required_string(parameters, "plot_view"; maximum_bytes = 1024) == session.view.value &&
         view.space == AIMORAProject.DrawingModelSpace && !haskey(parameters, "sheet_range") ||
         throw(ServiceError("INVALID_REQUEST", "Choose the current model view to plot."))
-    model = _drafting_scene(project, session.view, session.limits; plotting = true)
+    model = _drafting_scene(project, session.view, session.limits; plotting = true, conventions = session.symbol_conventions)
     result = Dict{String,Any}("revision" => revision, "view" => session.view.value, "scene" => model)
     if !haskey(parameters, "window")
         result["sizes"] = [Dict("name" => size.name, "width" => size.width, "height" => size.height)
@@ -1044,7 +1063,7 @@ function _describe_drafting_sheets(session::DraftingSession, parameters)
     for position in start:stop
         sheet = AIMORAProject.drawing_record(project.drawings, document.sheets[position])
         scene = _drafting_scene(project, sheet.view, session.limits;
-            plotting = true, point_count = points, port_count = ports)
+            plotting = true, point_count = points, port_count = ports, conventions = session.symbol_conventions)
         page = Dict{String,Any}("position" => position, "view" => sheet.view.value,
             "name" => sheet.name, "scene" => scene)
         remaining -= ncodeunits(JSON3.write(page)) + 1
@@ -1076,7 +1095,7 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
         "edit_operations" => ["draw.line", "draw.polyline", "draw.rectangle", "draw.text", "cross_reference.update", "cross_reference.detach", "draw.circle", "draw.arc", "draw.ellipse", "draw.dimension", "draw.radius_dimension", "draw.diameter_dimension", "draw.angle_dimension", "draw.leader", "draw.hatch", "draw.table", "modify.move", "modify.copy", "modify.scale", "modify.rotate", "modify.erase", "modify.mirror_horizontal", "modify.mirror_vertical", "modify.rotate_quarter", "modify.align_anchor_x", "modify.align_anchor_y", "modify.distribute_anchor_x", "modify.distribute_anchor_y", "modify.text", "modify.explode_paths", "modify.join_lines", "layer.create", "layer.update", "layer.delete", "modify.layer", "modify.appearance", "modify.break_at_point", "modify.trim", "modify.reverse_path", "edit.undo", "edit.redo"],
         "can_undo" => !isempty(session.history.undo),
         "can_redo" => !isempty(session.history.redo),
-        "drawing_scene" => _drafting_scene(project, view_id, session.limits),
+        "drawing_scene" => _drafting_scene(project, view_id, session.limits; conventions = session.symbol_conventions),
     )
     append!(description["edit_operations"], ["clipboard.copy", "clipboard.cut", "clipboard.paste"])
     append!(description["edit_operations"], ["block.create", "block.insert", "block.explode"])
@@ -1446,6 +1465,13 @@ function _drafting_plan(session::DraftingSession, request)
     if operation == "inspector.change_rating"
         session.inline_updates && length(selection) == 1 && isempty(points) ||
             throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE", "Rating edits require one asset in an inline project."))
+        if haskey(request["attributes"], "model_inputs")
+            return _transformer_edit(project, action, only(selection), request["attributes"]["model_inputs"])
+        end
+        if haskey(request["attributes"], "display_name")
+            return AIMORAProject._plan_designator_edit(project, action, only(selection),
+                _required_string(request["attributes"], "display_name"; maximum_bytes = 64); display_name = true)
+        end
         if haskey(request["attributes"], "designator")
             return AIMORAProject._plan_designator_edit(project, action, only(selection),
                 _required_string(request["attributes"], "designator"; maximum_bytes = 64))
@@ -1723,6 +1749,12 @@ function _drafting_plan(session::DraftingSession, request)
         entry.kind in (:layout, :sheet) && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
         entry.kind == :conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
         entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
+        if entry.kind == :transformer
+            replay = [AIMORAProject._semantic_sld_command(action, i, "winding_history", c.patch)
+                for (i,c) in enumerate(commands)]
+            return AIMORAProject._semantic_sld_plan(project, replay; physical_topology_changed =
+                any(c -> c.patch isa Union{AIMORAProject.AddGraphElementPatch,AIMORAProject.RemoveGraphElementPatch}, replay))
+        end
         entry.kind == :rating && return AIMORAProject._plan_engineering_field_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
@@ -2206,8 +2238,7 @@ function _drafting_plan(session::DraftingSession, request)
                     if item.identity.id == projection.semantic_projection)
             end
             find_asset = findfirst(item -> item.identity.id == owner, project.asset_library.assets)
-            if !isnothing(find_asset) && any(spec -> project.asset_library.assets[find_asset].asset_type ==
-                    _authoring_type(spec.model), values(_AUTHORING_SPECIFICATIONS))
+            if !isnothing(find_asset) && project.asset_library.assets[find_asset].asset_type in _PLACEMENT_TYPES
                 return AIMORAProject.plan_physical_asset_deletion(project, action, owner)
             end
         end
@@ -2263,7 +2294,7 @@ function _commit_drafting!(session::DraftingSession, request)
         elseif operation == "equipment.place" || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
             :equipment
         elseif operation == "inspector.change_rating"
-            :rating
+            haskey(request["attributes"], "model_inputs") ? :transformer : :rating
         else
             :drawing
         end
@@ -2303,7 +2334,7 @@ function _commit_drafting!(session::DraftingSession, request)
             "changed_owner_ids" => [id.value for id in plan.changed_owners],
             "affected_view_ids" => [session.view.value],
             "invalidations" => invalidations, "issues" => Any[],
-            "drawing_scene" => _drafting_scene(revision.project, view_id, session.limits),
+            "drawing_scene" => _drafting_scene(revision.project, view_id, session.limits; conventions = session.symbol_conventions),
             "drawing_layers" => _drafting_layer_descriptions(revision.project, view_id, session.limits),
             "drawing_blocks" => _drafting_block_descriptions(revision.project, view_id, session.limits),
             "drawing_groups" => _drafting_group_descriptions(revision.project, view_id, session.limits),

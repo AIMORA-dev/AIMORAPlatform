@@ -44,10 +44,10 @@ id = "network.overhead_line"
 path = "symbols/network.overhead_line.toml"
 source_sha256 = "9b3906b1ef84770b5285b47fa2b3108d7dbfacbbc4ad0b11a866ac434d45ee21"
 [[symbols]]
-content_sha256 = "121cbd91d1515e8b7af12bf8e5064288420baa05170110ed6eb2db0d796b2155"
+content_sha256 = "a1803d73ea596fd3e942efac39735840facb8e0a595a4fd660adfddc91acc334"
 id = "passive.shunt_capacitor"
 path = "symbols/passive.shunt_capacitor.toml"
-source_sha256 = "289d58e9145894bc418f30251e1223ea87297dc1aa7f11799c3b1958bf8e032c"
+source_sha256 = "7536a7e79a19abbd6f740be7a9dfe37f42661485d564ae7e05bf64fc6d4b2cb1"
 [[symbols]]
 content_sha256 = "0896edac488fb29c171cd51b5b7dbacd0b76cb2ce68f9cc635b7f4ce165468b5"
 id = "passive.shunt_reactor"
@@ -99,10 +99,10 @@ id = "switching.disconnector"
 path = "symbols/switching.disconnector.toml"
 source_sha256 = "6662d26ca36acffdf7ee40c4d07ac64d7acd479be6f9daad4f1aef28ee746c40"
 [[symbols]]
-content_sha256 = "47b89e33f5dccff4a599cd398827b9d32de8380d525c6a890630a4914380f849"
+content_sha256 = "2c68e4e5ec6d1fabb1e90cf69115acc79e28464d3ac9093199b18a046a95b879"
 id = "transformer.two_winding"
 path = "symbols/transformer.two_winding.toml"
-source_sha256 = "05932657201e7d8d821fac09312ff832bac85f7bd85f68db57f0357a4a08df79"
+source_sha256 = "e29464204513b62658e1ed17fb3cdeec9ccfaa693842293be34a0729770281a2"
 
 [[symbols]]
 content_sha256 = "30f927309b13a3f97c4f3a8eb8ed1db1db8c49b70ebce49f6ec84122c155a1ea"
@@ -117,10 +117,10 @@ path = "symbols/power.step_voltage_source.toml"
 source_sha256 = "07f0e685dd617331e22c358a2fe2cf1d005f0c4dcecbb3a80ddc0f671ac8bbfa"
 
 [[symbols]]
-content_sha256 = "1ba99d224089052a1eb9f7976794bbb3cc103fd05ca4abf2f75dbcbceea6f485"
+content_sha256 = "c75971926a9ec56eeb11bd8c0173858c6872bc76bbadd315b55907f31e1ff546"
 id = "passive.resistor"
 path = "symbols/passive.resistor.toml"
-source_sha256 = "6fd68dad7750eb31b78ec885958b40168b302b5e1c71e584f10a726586a87d77"
+source_sha256 = "f80e7284d73222ee9b749299d67e4f717cd27183b6b012177b32272661e365fa"
 
 [[symbols]]
 content_sha256 = "cb640d44889dbbf705d42971bc6bf200e3fae75469195ff6a9f8eb2de8504c3c"
@@ -133,3 +133,9 @@ content_sha256 = "4355ec5cac9c6f79392fb7cf08560101717a74c536bca07052525b15b7c1d3
 id = "power.junction"
 path = "symbols/power.junction.toml"
 source_sha256 = "07ddd243338e99201107a8086747cd89a278e50cc5e883a7bac2c87400927403"
+
+[[symbols]]
+content_sha256 = "55efbdf597a2ecf852535d50693e532ec2bc297b81c037c198f436ba35415b56"
+id = "transformer.three_winding"
+path = "symbols/transformer.three_winding.toml"
+source_sha256 = "13c79bc8847f3fd34838b5f26eb7aa23dd78b1d5a096b0343a4fd0d1bf6c7757"

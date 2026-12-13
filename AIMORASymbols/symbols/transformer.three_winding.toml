@@ -1,0 +1,24 @@
+format_version="1.0"
+id="transformer.three_winding"
+name="Three-winding transformer"
+asset_class="transformer"
+units="grid"
+bounds=["-10","-10","10","10"]
+rotations=[0,90,180,270]
+accessibility="Three-winding electrical transformer"
+provenance="AIMORA original"
+license="PolyForm-Noncommercial-1.0.0"
+default_state="normal"
+ports=[{id="primary",role="electrical",position=["-10","0"],direction=180},{id="secondary",role="electrical",position=["10","0"],direction=0},{id="tertiary",role="electrical",position=["0","10"],direction=90}]
+anchors=[{id="placement",role="placement",position=["0","0"]},{id="label",role="label",position=["0","9"]}]
+[styles.primary]
+stroke="#1b2630"
+stroke_width="1"
+fill="none"
+text_role="symbol"
+[states.normal.detail]
+primitives=[{type="circle",center=["0","5"],radius="4",style="primary"},{type="line",from=["0","9"],to=["0","10"],style="primary"},{type="circle",center=["-3","0"],radius="5",style="primary"},{type="circle",center=["3","0"],radius="5",style="primary"},{type="line",from=["-10","0"],to=["-8","0"],style="primary"},{type="line",from=["8","0"],to=["10","0"],style="primary"}]
+[states.normal.compact]
+primitives=[{type="circle",center=["0","5"],radius="4",style="primary"},{type="line",from=["0","9"],to=["0","10"],style="primary"},{type="circle",center=["-3","0"],radius="4",style="primary"},{type="circle",center=["3","0"],radius="4",style="primary"},{type="line",from=["-10","0"],to=["-7","0"],style="primary"},{type="line",from=["7","0"],to=["10","0"],style="primary"}]
+[states.normal.iec_sld]
+primitives=[{type="line",from=["-10","0"],to=["-7.5","0"],style="primary"},{type="circle",center=["-3","0"],radius="4.5",style="primary"},{type="circle",center=["3","0"],radius="4.5",style="primary"},{type="line",from=["7.5","0"],to=["10","0"],style="primary"},{type="circle",center=["0","5"],radius="4.5",style="primary"},{type="line",from=["0","9.5"],to=["0","10"],style="primary"}]
