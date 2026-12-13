@@ -195,6 +195,30 @@ function _plan_equipment_placement_replay(project::CanonicalProject, action::Pro
     return _semantic_sld_plan(project, replay; physical_topology_changed = true)
 end
 
+function _has_designator(project::CanonicalProject, owner::ProjectId)
+    record = project_record(project, owner)
+    return any(field -> field.name == "name" && field.value isa String, record.fields)
+end
+
+function _plan_designator_edit(project::CanonicalProject, action::ProjectId,
+    owner::ProjectId, text::AbstractString)
+    asset = canonical_asset(project, owner)
+    _has_designator(project, owner) || _semantic_fail(:missing_designator,
+        "This equipment has no editable designator.")
+    name = String(text)
+    1 <= ncodeunits(name) <= 64 && strip(name) == name && !any(iscntrl, name) &&
+        !occursin('\\', name) || _semantic_fail(:invalid_designator,
+            "Enter a single plain designator of up to 64 bytes without edge spaces.")
+    name == _circuit_device_name(project, asset) && return nothing
+    any(other -> other.identity.id != owner &&
+        lowercase(_circuit_device_name(project, other)) == lowercase(name),
+        project.asset_library.assets) && _semantic_fail(:duplicate_designator,
+            "Choose a designator that is not already in use.")
+    command = _semantic_sld_command(action, 1, "designator",
+        SetRecordFieldPatch(owner, CanonicalField("name", name)))
+    return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
+end
+
 function _plan_engineering_field_edit(project::CanonicalProject, action::ProjectId,
     owner::ProjectId, path::FieldPath, text::AbstractString)
     asset = canonical_asset(project, owner)
@@ -218,6 +242,13 @@ end
 function _plan_engineering_field_replay(project::CanonicalProject, action::ProjectId, commands)
     length(commands) == 1 || _semantic_fail(:invalid_rating_history, "Expected one retained engineering edit.")
     patch = only(commands).patch
+    if patch isa SetRecordFieldPatch && patch.field.name == "name" && patch.field.value isa String
+        canonical_asset(project, patch.owner)
+        _has_designator(project, patch.owner) || _semantic_fail(:invalid_rating_history,
+            "The retained designator has no equipment field.")
+        command = _semantic_sld_command(action, 1, "designator_history", patch)
+        return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
+    end
     patch isa SetAssetCommonPropertyPatch &&
         !isnothing(_editable_engineering_field(canonical_asset(project, patch.owner), patch.property)) ||
         _semantic_fail(:invalid_rating_history, "History may only replay the retained engineering edit.")
@@ -482,6 +513,23 @@ function plan_projection_rotation(project::CanonicalProject, action::ProjectId,
     return _plan_attached_projection(project, action, projection, replacement, resolve_offsets(project, replacement))
 end
 
+# Bound equipment captions follow the symbol. Off-sheet references stay at the sheet edge.
+function _attached_captions(project, projection, replacement)
+    projection.position == replacement.position && return DrawingLabel[]
+    owners = [item.semantic_owner for item in project.graphs.view_projections
+        if item.identity.id == projection.semantic_projection]
+    length(owners) == 1 || return DrawingLabel[]
+    owner = only(owners)
+    diff(a, b) = _drafting_coordinate_sum(a, ExactDecimal(-b.coefficient, b.exponent))
+    delta = DrawingCoordinate(diff(replacement.position.x, projection.position.x),
+        diff(replacement.position.y, projection.position.y))
+    return [DrawingLabel(label.identity, label.view, label.layer,
+        translate_drawing_coordinate(label.anchor, delta), label.text, label.provenance;
+        style = label.style, bound_owner = owner, bound_field = label.bound_field)
+        for label in project.drawings.labels if label.view == projection.view &&
+            label.bound_owner == owner && label.bound_field in ("designator", "nameplate", "electrical_values")]
+end
+
 function _plan_attached_projection(project, action, projection, replacement, terminal_offsets)
     isempty(projection.terminal_bindings) && return plan_projection_edit(project, action, replacement)
     connections = _projection_terminal_connections(project, projection)
@@ -490,6 +538,10 @@ function _plan_attached_projection(project, action, projection, replacement, ter
         if other.view == projection.view && other.identity.id != projection.identity.id
         for binding in other.terminal_bindings)
     commands = [_semantic_sld_command(action, 1, "projection", ReplaceDrawingRecordPatch(replacement))]
+    for caption in _attached_captions(project, projection, replacement)
+        push!(commands, _semantic_sld_command(action, length(commands) + 1,
+            "caption", ReplaceDrawingRecordPatch(caption)))
+    end
     for route in project.drawings.routes
         route.view == projection.view && haskey(connections, route.semantic_connection) || continue
         terminal_id = connections[route.semantic_connection]
@@ -509,6 +561,8 @@ end
 
 function _plan_projection_history(project::CanonicalProject, action::ProjectId, commands, projection)
     connections = _projection_terminal_connections(project, projection)
+    current = drawing_record(project.drawings, projection.identity.id)
+    captions = _attached_captions(project, current, projection)
     replay = ProjectCommand[]
     for command in commands
         patch = command.patch
@@ -518,6 +572,9 @@ function _plan_projection_history(project::CanonicalProject, action::ProjectId, 
         if replacement isa DrawingProjection
             replacement.identity == projection.identity || _semantic_fail(:invalid_projection_history,
                 "Projection history requires one moved projection.")
+        elseif replacement isa DrawingLabel
+            replacement in captions || _semantic_fail(:invalid_projection_history,
+                "Projection history may only translate bound captions with the symbol.")
         else
             replacement isa DrawingRoute && replacement.view == projection.view &&
                 haskey(connections, replacement.semantic_connection) ||

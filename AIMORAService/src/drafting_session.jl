@@ -734,8 +734,17 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
     for label in project.drawings.labels
         label.view == view_id && label.layer in visible_layers || continue
         asset = isnothing(label.bound_owner) ? nothing : get(semantic_assets, label.bound_owner, nothing)
-        text = !isnothing(asset) && label.bound_field == "electrical_values" ?
-            _drafting_equipment_caption(label.text, asset; electrical_only = true) : label.text
+        text = if !isnothing(asset) && label.bound_field in ("designator", "continuation")
+            AIMORAProject._circuit_device_name(project, asset)
+        elseif !isnothing(asset) && label.bound_field == "nameplate"
+            record = AIMORAProject.project_record(project, label.bound_owner)
+            field = findfirst(item -> item.name == "nameplate" && item.value isa String, record.fields)
+            isnothing(field) ? label.text : record.fields[field].value
+        elseif !isnothing(asset) && label.bound_field == "electrical_values"
+            _drafting_equipment_caption(label.text, asset; electrical_only = true)
+        else
+            label.text
+        end
         add_item(label, "text", [label.anchor]; text)
     end
     for projection in project.drawings.projections
@@ -810,7 +819,15 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             designator = AIMORAProject._circuit_device_name(project, asset)
             caption = _drafting_equipment_caption(designator, asset)
             x, y = display_point(projection.position)
-            offset = symbol.id in ("passive.resistor", "passive.inductor", "network.cable") ? (-18, 19) : (14, 4)
+            horizontal = iszero(mod(rotation.numerator, 180))
+            below = horizontal && symbol.id in ("passive.resistor", "passive.inductor",
+                "network.cable", "switching.circuit_breaker", "power.busbar")
+            offset = below ? (-18, 19) : (14, 4)
+            if symbol.id == "switching.circuit_breaker"
+                caption *= " · OPEN · visual only"
+            elseif symbol.id in ("load.static", "power.busbar")
+                caption *= " · visual only"
+            end
             label_id = AIMORAProject.ProjectId(projection.identity.id.value * ".value_label")
             label = AIMORAProject.DrawingLabel(AIMORAProject.ObjectIdentity(label_id), view_id,
                 projection.layer, projection.position, caption, projection.provenance;
@@ -1158,6 +1175,14 @@ function _open_drafting_session!(state::ServiceState, record::ProjectRecord, par
     view_text = get(parameters, "drawing_view_id", nothing)
     views = [view for view in project.drawings.views if
         isnothing(view_text) ? view.space == AIMORAProject.DrawingModelSpace : view.identity.id.value == view_text]
+    # A single issued document may identify its opening model through the first sheet.
+    if isnothing(view_text) && length(views) > 1 && length(project.drawings.documents) == 1
+        sheets = only(project.drawings.documents).sheets
+        if !isempty(sheets)
+            windows = [window for window in project.drawings.viewports if window.sheet == first(sheets)]
+            length(windows) == 1 && filter!(item -> item.identity.id == only(windows).view, views)
+        end
+    end
     length(views) == 1 || throw(ServiceError(
         "DRAWING_VIEW_REQUIRED", "Choose one existing drawing view to open for editing.",
     ))
@@ -1416,6 +1441,10 @@ function _drafting_plan(session::DraftingSession, request)
     if operation == "inspector.change_rating"
         session.inline_updates && length(selection) == 1 && isempty(points) ||
             throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE", "Rating edits require one asset in an inline project."))
+        if haskey(request["attributes"], "designator")
+            return AIMORAProject._plan_designator_edit(project, action, only(selection),
+                _required_string(request["attributes"], "designator"; maximum_bytes = 64))
+        end
         return AIMORAProject._plan_engineering_field_edit(project, action, only(selection),
             AIMORAProject.FieldPath(request["attributes"]["field"]), request["attributes"]["rating"])
     end

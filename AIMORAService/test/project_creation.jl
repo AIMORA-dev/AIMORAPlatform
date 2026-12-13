@@ -106,6 +106,40 @@ end
             "view_id" => reopened["drawing_view_id"]))
         @test inspected["values"]["rating.electrical.length"]["value"] == "100"
         @test !cable["can_run_transient"]
+        function rename(value, revision = inspected["revision"])
+            send("inspector.commit", Dict("project_id" => project_id, "asset_id" => row["owner_id"],
+                "base_revision" => revision, "edits" => [Dict("path" => "asset.name", "value" => value)]))
+        end
+        for invalid in ("r1", "two\nlines", " padded", "x"^65)
+            @test_throws ServiceError rename(invalid)
+        end
+        changed = rename("F-06")
+        @test_throws ServiceError rename("STALE")
+        @test any(item -> item["name"] == "F-06" && item["owner_id"] == row["owner_id"], changed["equipment"])
+        @test any(item -> startswith(get(item, "text", ""), "F-06"), changed["drawing_scene"]["items"])
+        undo = edit("edit.undo", changed["drawing_revision"])
+        @test undo["equipment"] == cable["equipment"]
+        redo = edit("edit.redo", undo["revision"])
+        @test redo["equipment"] == changed["equipment"]
+        feeder = redo
+        for (symbol, tag, roles) in (("power.busbar", "B1", ["right"]),
+                ("switching.circuit_breaker", "Q1", ["incoming", "outgoing"]),
+                ("load.static", "L1", ["supply"]))
+            entry = "aimora://catalog/system/$symbol@1.0.0"
+            @test opened["equipment_library"][entry]["available"]
+            feeder = edit("equipment.place", feeder["revision"]; entry)
+            @test !feeder["can_run_transient"]
+            device = only(filter(r -> r["name"] == tag, feeder["equipment"]))
+            scene = feeder["drawing_scene"]
+            instance = only(filter(r -> r["owner_id"] == device["owner_id"], scene["symbol_instances"]))
+            @test [p["label"] for p in instance["electrical_ports"]] == [tag * " · " * role for role in roles]
+            @test all(p -> p["open"], instance["electrical_ports"])
+            @test any(item -> startswith(get(item, "text", ""), tag * " · ") &&
+                endswith(item["text"], "visual only"), scene["items"])
+        end
+        @test send("project.save", Dict("project_id" => project_id, "base_revision" => feeder["revision"]))["saved"]
+        send("project.close", Dict("project_id" => project_id))
+        @test send("project.open", Dict("path" => path, "mode" => "drafting"))["equipment"] == feeder["equipment"]
     end
 end
 

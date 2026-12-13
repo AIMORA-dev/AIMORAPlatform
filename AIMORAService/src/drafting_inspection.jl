@@ -85,6 +85,9 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     terminals = [port.identity.id.value for port in project.graphs.ports if port.owner == asset.identity.id]
     ratings = Tuple{String,String,String}[]
     editable_ratings = Set{String}()
+    if session.inline_updates && AIMORAProject._has_designator(project, asset.identity.id)
+        push!(editable_ratings, "asset.name")
+    end
     for property in asset.common
         value = property.value
         value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} || continue
@@ -182,11 +185,16 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
         length(edits) == 1 || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",
             "Edit one declared engineering value at a time."))
         edit = only(edits)
-        startswith(edit["path"], "rating.") && edit["value"] isa AbstractString &&
+        rename = edit["path"] == "asset.name"
+        (rename || startswith(edit["path"], "rating.")) && edit["value"] isa AbstractString &&
             isempty(get(edit, "display_unit", "")) || throw(ServiceError(
                 "INSPECTOR_EDIT_UNAVAILABLE", "Use the declared engineering value in its fixed unit."))
-        attributes["rating"] = edit["value"]
-        attributes["field"] = chop(edit["path"]; head = length("rating."), tail = 0)
+        if rename
+            attributes["designator"] = edit["value"]
+        else
+            attributes["rating"] = edit["value"]
+            attributes["field"] = chop(edit["path"]; head = length("rating."), tail = 0)
+        end
         push!(owners, asset_id)
     else
         entries = operation == "edit.undo" ? session.history.undo : session.history.redo
@@ -208,7 +216,7 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
         "invalidated_result_ids" => String[],
         "drawing_revision" => updated["revision"], "project_id" => request["project_id"],
         "modified" => updated["modified"], "can_undo" => updated["can_undo"], "can_redo" => updated["can_redo"],
-        "drawing_scene" => updated["drawing_scene"]))
+        "equipment" => updated["equipment"], "drawing_scene" => updated["drawing_scene"]))
 end
 
 function _drafting_inspection_provider(session::DraftingSession)
