@@ -43,20 +43,30 @@ include("semantic_symbol_fixture.jl")
                 "semantic_ids" => ids, "points" => [], "attributes" => Dict{String,Any}(),
             )).result
         end
-        catalogue_id = "aimora://catalog/system/power.busbar@1.0.0"
-        placement_error = try
-            dispatch_request!(service, "place", "semantic.commit", Dict(
-                "project_id" => opened["project_id"], "base_revision" => opened["revision"],
-                "transaction_id" => "place", "operation" => "equipment.place",
-                "semantic_ids" => [catalogue_id], "points" => [[10, 10]],
-                "attributes" => Dict("catalog_id" => catalogue_id, "assembly" => false),
-            ))
-            nothing
-        catch exception
-            exception
+        for (symbol_id, guidance) in (("power.busbar", "new compact circuit drawing"),
+                ("transformer.two_winding", "canonical equipment"))
+            catalogue_id = "aimora://catalog/system/$symbol_id@1.0.0"
+            @test !opened["equipment_library"][catalogue_id]["available"]
+            placement_error = try
+                dispatch_request!(service, "place-$symbol_id", "semantic.commit", Dict(
+                    "project_id" => opened["project_id"], "base_revision" => opened["revision"],
+                    "transaction_id" => "place-$symbol_id", "operation" => "equipment.place",
+                    "semantic_ids" => [catalogue_id], "points" => [[10, 10]],
+                    "attributes" => Dict("catalog_id" => catalogue_id, "assembly" => false),
+                ))
+                nothing
+            catch exception
+                exception
+            end
+            @test placement_error isa ServiceError && placement_error.code == "SEMANTIC_EDIT_UNAVAILABLE"
+            @test placement_error isa ServiceError && occursin("typed terminals", placement_error.message)
+            @test placement_error isa ServiceError && occursin(guidance, placement_error.message)
+            after = dispatch_request!(service, "check-$symbol_id", "project.describe",
+                Dict("project_id" => opened["project_id"])).result
+            @test after["revision"] == opened["revision"]
+            @test after["drawing_scene"] == opened["drawing_scene"]
+            @test !after["can_undo"] && !after["can_redo"] && !after["modified"]
         end
-        @test placement_error isa ServiceError && placement_error.code == "SEMANTIC_EDIT_UNAVAILABLE"
-        @test placement_error isa ServiceError && occursin("typed terminals", placement_error.message)
         unchanged = edit("layout.initial", opened["revision"])
         @test unchanged["revision"] == opened["revision"]
         @test !unchanged["can_undo"] && !unchanged["can_redo"]

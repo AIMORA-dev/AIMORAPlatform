@@ -45,6 +45,32 @@ function _dxf_curve(entity, identity)
     return formats.DxfEllipse(identity..., center, major, ratio)
 end
 
+function _dxf_stroke(style, guide)
+    pattern = guide ? "dash" : "solid"
+    weight = nothing
+    if !isnothing(style)
+        style.kind == AIMORAProject.DrawingLineStyle || throw(ArgumentError("Expected a line style."))
+        for property in style.properties
+            if property.name.value == "property.line_pattern"
+                property.value in ("solid", "dash", "dot", "dash_dot") ||
+                    throw(ArgumentError("Unsupported stroke pattern."))
+                pattern = property.value
+            elseif property.name.value == "property.plot_lineweight" &&
+                    property.value isa AIMORAProject.ExactDecimal
+                width = AIMORAProject.exact_rational(property.value)
+                units, remainder = divrem(100 * width.numerator, width.denominator)
+                iszero(remainder) && 0 < units <= typemax(Int) ||
+                    throw(ArgumentError("The plot weight is not exact in hundredths of a millimetre."))
+                weight = Int(units)
+            else
+                # The screen width and the plot weight are separate properties.
+                throw(ArgumentError("Unsupported DXF stroke property."))
+            end
+        end
+    end
+    return AIMORAProject.AIMORAFormats.DxfStroke(Symbol(pattern), weight)
+end
+
 function _describe_dxf(session::DraftingSession, parameters, revision)
     project = session.revision.project
     view = AIMORAProject.drawing_record(project.drawings, session.view)
@@ -53,8 +79,14 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         !haskey(parameters, "plot_view") && !haskey(parameters, "sheet_range") ||
         throw(ServiceError("INVALID_REQUEST", "Choose the current model view for DXF export."))
     drawings = project.drawings
+    # Older clients cannot tell the user that hidden geometry will be included.
+    include_layer_states = get(parameters, "dxf_layer_states", false)
+    include_layer_states isa Bool || throw(ServiceError("INVALID_REQUEST", "Expected a Boolean layer option."))
     formats = AIMORAProject.AIMORAFormats
     layers = Dict(layer.identity.id => layer for layer in drawings.layers if layer.document == view.document)
+    styles = Dict(style.identity.id => style for style in drawings.styles if style.document == view.document)
+    layer_states = Dict{String,formats.DxfLayerState}()
+    strokes = Dict{String,formats.DxfStroke}()
     entities = formats.DxfEntity[]
     rejected = String[]
     limit = session.limits.max_semantic_ids
@@ -71,11 +103,22 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         is_curve = (entity.kind.value == "entity.circle" && length(entity.points) == 2) ||
             (entity.kind.value == "entity.arc" && length(entity.points) == 3) ||
             (entity.kind.value == "entity.ellipse" && length(entity.points) in (2, 3))
-        if !(is_line || is_path || is_curve) ||
-            !isnothing(entity.style) || !isnothing(entity.block_definition) ||
-            !layer.visible || !layer.printable
+        if !(is_line || is_path || is_curve) || !isnothing(entity.block_definition) ||
+                (!include_layer_states && !(layer.visible && layer.printable))
             push!(rejected, entity.identity.id.value)
             continue
+        end
+        layer_states[entity.layer.value] = formats.DxfLayerState(layer.visible, layer.printable)
+        guide = is_line && !layer.printable
+        if !isnothing(entity.style) || guide
+            style = isnothing(entity.style) ? nothing : styles[entity.style]
+            try
+                strokes[entity.identity.id.value] = _dxf_stroke(style, guide)
+            catch err
+                err isa ArgumentError || rethrow()
+                push!(rejected, entity.identity.id.value)
+                continue
+            end
         end
         identity = (entity.identity.id.value, entity.layer.value, layer.name)
         if is_line
@@ -101,11 +144,12 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         label.view == session.view || continue
         reserve_item()
         layer = layers[label.layer]
-        if !isnothing(label.style) || !isnothing(label.bound_owner) ||
-            !layer.visible || !layer.printable || !formats.dxf_plain_text(label.text)
+        if !isnothing(label.style) || !isnothing(label.bound_owner) || !formats.dxf_plain_text(label.text) ||
+                (!include_layer_states && !(layer.visible && layer.printable))
             push!(rejected, label.identity.id.value)
             continue
         end
+        layer_states[label.layer.value] = formats.DxfLayerState(layer.visible, layer.printable)
         # Studio's default 10 pt expressed as nominal millimetres, independent of screen DPI.
         push!(entities, formats.DxfText(label.identity.id.value, label.layer.value, layer.name,
             _dxf_point(label.anchor), 10 * 25.4 / 72, label.text))
@@ -133,9 +177,14 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         "line_count" => lines, "polyline_count" => paths,
         "curve_count" => length(entities) - lines - paths - labels, "text_count" => labels,
         "unsupported" => sort!(rejected))
+    if include_layer_states
+        result["hidden_layer_count"] = count(state -> !state.visible, values(layer_states))
+        result["nonprinting_layer_count"] = count(state -> !state.printable, values(layer_states))
+    end
     if isempty(rejected) && !isempty(entities)
         result["dxf"] = try
             formats.write_dxf_entities(entities, session.view.value, session.revision.id.sha256;
+                layer_states, strokes,
                 max_bytes = session.limits.max_control_frame_bytes - 1024)
         catch err
             err isa ArgumentError || rethrow()

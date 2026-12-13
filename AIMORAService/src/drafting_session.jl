@@ -1091,7 +1091,7 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
     push!(description["edit_operations"], "view.switch")
     session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create"])
-    if session.inline_updates &&
+    if session.inline_updates && AIMORAProject.drawing_record(project.drawings, session.layer).visible &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
         push!(description["edit_operations"], "conductor.connect")
     end
@@ -1189,11 +1189,12 @@ function _open_drafting_session!(state::ServiceState, record::ProjectRecord, par
     view = only(views)
     layer_text = get(parameters, "drawing_layer_id", nothing)
     layers = [layer for layer in project.drawings.layers if layer.document == view.document &&
-        (isnothing(layer_text) ? layer.visible : layer.identity.id.value == layer_text)]
+        (isnothing(layer_text) || layer.identity.id.value == layer_text)]
     !isempty(layers) || throw(ServiceError(
-        "DRAWING_LAYER_REQUIRED", "Choose an existing layer; the document has no matching visible default layer.",
+        "DRAWING_LAYER_REQUIRED", "Choose an existing layer in this drawing document.",
     ))
-    sort!(layers; by = layer -> layer.identity.id.value)
+    # Keep layer editing available even if the last visible layer was hidden before save.
+    sort!(layers; by = layer -> (!layer.visible, layer.identity.id.value))
     register_drafting_session!(state, record.id, loaded.value, view.identity.id, first(layers).identity.id;
         inline_updates = inline_updates && endswith(lowercase(record.canonical_path), ".aimora.yaml"))
     return merge(_project_descriptor(record), state.semantic_edit_providers[record.id].describe())
@@ -1353,7 +1354,11 @@ function _drafting_plan(session::DraftingSession, request)
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
     operation = request["operation"]
     points = _drafting_points(request)
-    operation == "equipment.place" && return _drafting_equipment_placement(session, action, request, points)
+    if operation == "equipment.place"
+        AIMORAProject.drawing_record(project.drawings, session.layer).visible ||
+            throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Show the default drawing layer before placement."))
+        return _drafting_equipment_placement(session, action, request, points)
+    end
     close_path = get(request["attributes"], "close_path", false)
     close_path isa Bool || throw(ServiceError("INVALID_REQUEST", "Path closure must be a boolean."))
     if close_path
@@ -1676,8 +1681,10 @@ function _drafting_plan(session::DraftingSession, request)
             font_italic = get(attributes, "font_italic", nothing), paragraph_width)
     end
     drawing_layer = session.layer
-    if startswith(operation, "draw.") && haskey(request["attributes"], "layer_id")
-        drawing_layer = AIMORAProject.ProjectId(_required_string(request["attributes"], "layer_id"; maximum_bytes = 1024))
+    if startswith(operation, "draw.")
+        if haskey(request["attributes"], "layer_id")
+            drawing_layer = AIMORAProject.ProjectId(_required_string(request["attributes"], "layer_id"; maximum_bytes = 1024))
+        end
         layer = AIMORAProject.drawing_record(project.drawings, drawing_layer)
         view = AIMORAProject.drawing_record(project.drawings, session.view)
         layer isa AIMORAProject.DrawingLayer && layer.document == view.document && layer.visible ||
@@ -2316,11 +2323,13 @@ function _commit_drafting!(session::DraftingSession, request)
             result["drawing_views"] = _drafting_views(revision.project, view_id, session.limits)
             result["can_edit_sheets"] = session.inline_updates
         end
-        if view_id != session.view
+        visible = AIMORAProject.drawing_record(revision.project.drawings, session.layer).visible
+        if view_id != session.view || visible !=
+                AIMORAProject.drawing_record(session.revision.project.drawings, session.layer).visible
             result["equipment_library"] = _drafting_equipment_library(session;
                 view_id, current = revision.project)
             view = AIMORAProject.drawing_record(revision.project.drawings, view_id)
-            result["edit_operations"] = session.inline_updates && !isnothing(view.semantic_view) ?
+            result["edit_operations"] = visible && session.inline_updates && !isnothing(view.semantic_view) ?
                 ["conductor.connect"] : String[]
         end
         isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)

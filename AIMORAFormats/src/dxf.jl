@@ -1,5 +1,32 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 export DxfText, dxf_plain_text, DxfCircle, DxfArc, DxfEllipse, DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
+export DxfLayerState, DxfStroke
+
+struct DxfLayerState
+    visible::Bool
+    printable::Bool
+end
+
+# Simple linetypes in millimetres. Positive lengths draw, negative lengths skip.
+const _DXF_PATTERNS = (
+    solid = ("CONTINUOUS", ()),
+    dash = ("AIMORA_DASH", (4, -2)),
+    dot = ("AIMORA_DOT", (0, -2)),
+    dash_dot = ("AIMORA_DASH_DOT", (4, -2, 0, -2)),
+)
+
+"""Model-space linetype and optional DXF group 370 lineweight in hundredths of a millimetre."""
+struct DxfStroke
+    pattern::Symbol
+    weight::Union{Nothing,Int}
+    function DxfStroke(pattern::Symbol, weight::Union{Nothing,Int} = nothing)
+        haskey(_DXF_PATTERNS, pattern) || throw(ArgumentError("Unsupported DXF line pattern."))
+        isnothing(weight) || weight in (5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53,
+            60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211) ||
+            throw(ArgumentError("Choose a standard positive DXF lineweight."))
+        return new(pattern, weight)
+    end
+end
 
 """An independent model-space line. Coordinates are Cartesian millimetres."""
 struct DxfLine
@@ -183,6 +210,8 @@ write_dxf_lines(lines::AbstractVector{DxfLine}, view::String, revision::String; 
 
 """Serialize a bounded ASCII AC1015 drawing with AIMORA XDATA. No filesystem access."""
 function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String, revision::String;
+    layer_states::AbstractDict{String,DxfLayerState} = Dict{String,DxfLayerState}(),
+    strokes::AbstractDict{String,DxfStroke} = Dict{String,DxfStroke}(),
     max_bytes::Int = 4 * 1024 * 1024)
     _dxf_identity(view)
     occursin(r"\A[0-9a-f]{64}\z", revision) || throw(ArgumentError("Invalid DXF revision."))
@@ -203,8 +232,14 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
         get!(layers, uppercase(name), entry) == entry &&
             get!(layer_names, entity.layer_id, name) == name ||
             throw(ArgumentError("Ambiguous DXF layer name or identity."))
+        entity isa DxfText && haskey(strokes, entity.id) &&
+            throw(ArgumentError("Stroke overrides require geometry."))
         _validate_dxf_geometry(entity)
     end
+    all(id -> haskey(layer_names, id), keys(layer_states)) ||
+        throw(ArgumentError("DXF layer settings must identify a used layer."))
+    all(id -> id in ids, keys(strokes)) ||
+        throw(ArgumentError("DXF strokes must identify exported geometry."))
 
     io = IOBuffer()
     function pair(code, value)
@@ -241,14 +276,38 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
     pair(2, "AIMORA")
     pair(70, 0)
     pair(0, "ENDTAB")
+    if !isempty(strokes)
+        used = Set(stroke.pattern for stroke in values(strokes))
+        push!(used, :solid)
+        table("LTYPE", length(used))
+        for key in keys(_DXF_PATTERNS)
+            key in used || continue
+            name, lengths = _DXF_PATTERNS[key]
+            record("LTYPE", "AcDbSymbolTableRecord")
+            pair(100, "AcDbLinetypeTableRecord")
+            pair(2, name)
+            pair(70, 0)
+            pair(3, name)
+            pair(72, 65)
+            pair(73, length(lengths))
+            pair(40, sum(abs, lengths; init = 0))
+            for segment in lengths
+                pair(49, segment)
+                pair(74, 0)
+            end
+        end
+        pair(0, "ENDTAB")
+    end
     table("LAYER", length(layers))
     for (id, name) in sort!(collect(values(layers)))
         record("LAYER", "AcDbSymbolTableRecord")
         pair(100, "AcDbLayerTableRecord")
         pair(2, name)
         pair(70, 0)
-        pair(62, 7)
+        state = get(layer_states, id, DxfLayerState(true, true))
+        pair(62, state.visible ? 7 : -7)
         pair(6, "CONTINUOUS")
+        state.printable || pair(290, 0)
         pair(1001, "AIMORA")
         pair(1000, id)
     end
@@ -259,6 +318,11 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
     for entity in sort(collect(entities); by = item -> item.id)
         record(_dxf_kind(entity), "AcDbEntity")
         pair(8, entity.layer)
+        if haskey(strokes, entity.id)
+            stroke = strokes[entity.id]
+            pair(6, first(_DXF_PATTERNS[stroke.pattern]))
+            isnothing(stroke.weight) || pair(370, stroke.weight)
+        end
         _dxf_geometry(pair, entity)
         pair(1001, "AIMORA")
         for value in (entity.id, entity.layer_id, view, revision)

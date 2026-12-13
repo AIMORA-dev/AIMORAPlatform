@@ -80,7 +80,19 @@ end
                 "attributes" => isnothing(entry) ? Dict() : Dict("catalog_id" => entry, "assembly" => false)))
         end
         @test_throws ServiceError edit("equipment.place", opened["revision"]; entry = transformer)
-        placed = edit("equipment.place", opened["revision"]; entry = resistor)
+        hidden = send("semantic.commit", Dict("project_id" => project_id,
+            "base_revision" => opened["revision"], "transaction_id" => "hide-default",
+            "operation" => "layer.update", "semantic_ids" => [], "points" => [],
+            "attributes" => Dict("layer_id" => opened["drawing_layer_id"],
+                "name" => "Circuit", "visible" => false, "printable" => true)))
+        @test !hidden["equipment_library"][resistor]["available"]
+        @test occursin("Circuit", hidden["equipment_library"][resistor]["reason"])
+        @test !("conductor.connect" in hidden["edit_operations"])
+        @test_throws ServiceError edit("equipment.place", hidden["revision"]; entry = resistor)
+        shown = edit("edit.undo", hidden["revision"])
+        @test shown["equipment_library"][resistor]["available"]
+        @test "conductor.connect" in shown["edit_operations"]
+        placed = edit("equipment.place", shown["revision"]; entry = resistor)
         @test placed["can_undo"] && !placed["can_run_transient"]
         @test only(placed["equipment"])["name"] == "R1"
         instance = only(placed["drawing_scene"]["symbol_instances"])

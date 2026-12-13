@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 const _DraftingProject = AIMORAProject
 const _AUTHORING_SPECIFICATIONS = Dict(spec.id => spec for spec in AIMORACatalogs.EQUIPMENT_AUTHORING)
+const _COMPACT_PLACEMENT_GUIDANCE =
+    "Create a new compact circuit drawing to place this equipment with its typed terminals."
 const _AUTHORING_NAMESPACE_UUID = UUID("1867e578-e373-4a38-a813-9703fe6c30ba")
 const _AUTHORING_PROVENANCE = _DraftingProject.ProvenanceSource(
     _DraftingProject.ProjectId("source.aimora.equipment"), "AIMORA standard circuit equipment",
@@ -74,8 +76,7 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     schema = _authoring_schema(spec.model)
     session.inline_updates && !isnothing(view.semantic_view) &&
         any(item -> item.identity == schema, current.registry.schemas) ||
-        throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
-            "Create a new compact circuit drawing to place this equipment."))
+        throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE", _COMPACT_PLACEMENT_GUIDANCE))
     source = _AUTHORING_PROVENANCE
     identity(suffix) = project.ObjectIdentity(project.ProjectId(action.value * "." * suffix))
     owner = identity("asset")
@@ -111,17 +112,19 @@ end
 function _drafting_equipment_library(session::DraftingSession; view_id = session.view,
     current = session.revision.project)
     view = AIMORAProject.drawing_record(current.drawings, view_id)
+    layer = AIMORAProject.drawing_record(current.drawings, session.layer)
     previews = Dict{String,Any}()
     for entry in AIMORACatalogs.native_equipment_library_document(; authoring = true)["entries"]
         id = entry["id"]
         spec = get(_AUTHORING_SPECIFICATIONS, id, nothing)
-        available = session.inline_updates && !isnothing(view.semantic_view) && !isnothing(spec) &&
+        available = layer.visible && session.inline_updates && !isnothing(view.semantic_view) && !isnothing(spec) &&
             any(item -> item.identity == _authoring_schema(spec.model), current.registry.schemas)
         reason = available ? "" : isnothing(spec) ?
             "Canonical placement is unavailable for this equipment model." :
             view.space == AIMORAProject.DrawingPaperSpace ?
             "Switch to model space to place circuit equipment." :
-            "Create a new compact circuit drawing to place this equipment."
+            !layer.visible ? "Show layer $(layer.name) before placing equipment." :
+            _COMPACT_PLACEMENT_GUIDANCE
         row = Dict{String,Any}("available" => available, "reason" => reason)
         symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, entry["symbol_id"], nothing)
         if !isnothing(symbol)

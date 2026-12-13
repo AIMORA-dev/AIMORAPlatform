@@ -52,9 +52,11 @@ end
         project_id = opened["project_id"]
         model = opened["drawing_view_id"]
         edit, _, _, _, save, describe, revision = sheet_actions(state, project_id, opened)
-        function exchange(; view = model, base = revision[])
+        function exchange(; view = model, base = revision[], layer_states = nothing)
+            parameters = Dict{String,Any}("project_id" => project_id, "base_revision" => base, "dxf_view" => view)
+            isnothing(layer_states) || (parameters["dxf_layer_states"] = layer_states)
             AIMORAService.dispatch_request!(state, "export", "project.describe",
-                Dict("project_id" => project_id, "base_revision" => base, "dxf_view" => view)).result
+                parameters).result
         end
         @test !haskey(exchange(), "dxf")
         original = read(path)
@@ -127,6 +129,44 @@ end
         save()
         saved = read(path)
         @test occursin(owner, exchange()["dxf"])
+        @test read(path) == saved
+        @test_throws ServiceError exchange(layer_states = 1)
+        edit("modify.appearance", [owner]; attributes = Dict("stroke_pattern" => "dash_dot",
+            "plot_lineweight" => "0.35"))
+        styled = exchange(layer_states = true)
+        @test occursin("6\r\nAIMORA_DASH_DOT\r\n370\r\n35\r\n", styled["dxf"])
+        @test styled["hidden_layer_count"] == styled["nonprinting_layer_count"] == 0
+        for attributes in (Dict("stroke_color" => "#123456"), Dict("stroke_width" => "2"),
+                Dict("plot_lineweight" => "0.34"), Dict("plot_lineweight" => "0.35000000000000001"))
+            edit("modify.appearance", [owner]; attributes)
+            rejected = exchange(layer_states = true)
+            @test rejected["unsupported"] == [owner]
+            @test !haskey(rejected, "dxf")
+            edit("edit.undo")
+            restored = exchange(layer_states = true)
+            # Undo restores appearance while issuing a new revision for every entity.
+            previous_digest = chop(styled["revision"]; head = 7, tail = 0)
+            current_digest = chop(revision[]; head = 7, tail = 0)
+            @test restored["revision"] == revision[] != styled["revision"]
+            @test count("1000\r\n$current_digest\r\n", restored["dxf"]) == 7
+            @test restored["dxf"] == replace(styled["dxf"],
+                "1000\r\n$previous_digest\r\n" => "1000\r\n$current_digest\r\n")
+        end
+        layer = only(edit("layer.create"; attributes = Dict("name" => "Guides"))["changed_owner_ids"])
+        guide = edit("draw.line", String[], [[0, 0], [25, 0]]; attributes = Dict("layer_id" => layer))
+        note = edit("draw.text", String[], [[0, 4]]; attributes = Dict("layer_id" => layer, "text" => "Guide"))
+        edit("layer.update"; attributes = Dict("layer_id" => layer, "name" => "Guides",
+            "visible" => false, "printable" => false))
+        @test exchange()["unsupported"] == sort(vcat(guide["changed_owner_ids"], note["changed_owner_ids"]))
+        @test !haskey(exchange(), "dxf")
+        before_export = describe()
+        layers = exchange(layer_states = true)
+        @test layers["hidden_layer_count"] == layers["nonprinting_layer_count"] == 1
+        @test occursin("62\r\n-7\r\n6\r\nCONTINUOUS\r\n290\r\n0\r\n", layers["dxf"])
+        @test occursin("8\r\nGuides\r\n6\r\nAIMORA_DASH\r\n", layers["dxf"])
+        @test occursin("1\r\nGuide\r\n", layers["dxf"])
+        @test exchange(layer_states = true) == layers
+        @test describe() == before_export
         @test read(path) == saved
     end
 end

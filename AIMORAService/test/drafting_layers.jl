@@ -90,6 +90,28 @@ using Test
             attributes = Dict("layer_id" => current_id))
         @test_throws ServiceError edit("draw.line", String[], [[0.0, 0.0], [1.0, 1.0]];
             attributes = Dict("layer_id" => drawn_id))
+        default_id = only(opened["drawing_layers"])["id"]
+        edit("layer.update"; attributes = Dict("layer_id" => default_id,
+            "name" => "Guides", "visible" => false, "printable" => false))
+        @test_throws ServiceError edit("draw.line", String[], [[0.0, 0.0], [1.0, 1.0]])
+        @test AIMORAService.dispatch_request!(state, "save-hidden", "project.save",
+            Dict("project_id" => project_id, "base_revision" => revision[])).result["saved"]
+        hidden_bytes = read(path)
+        state = AIMORAService.ServiceState(configuration)
+        @test_throws ServiceError AIMORAService.dispatch_request!(state, "invalid", "project.open",
+            Dict("path" => path, "mode" => "drafting", "drawing_layer_id" => "layer.missing"))
+        recovered = AIMORAService.dispatch_request!(state, "reopen-hidden", "project.open",
+            Dict("path" => path, "mode" => "drafting")).result
+        project_id = recovered["project_id"]
+        revision[] = recovered["revision"]
+        @test all(layer -> !layer["visible"], recovered["drawing_layers"])
+        @test isempty(recovered["drawing_scene"]["items"]) && !recovered["modified"]
+        @test read(path) == hidden_bytes
+        @test_throws ServiceError edit("draw.line", String[], [[0.0, 0.0], [1.0, 1.0]])
+        shown = edit("layer.update"; attributes = Dict("layer_id" => current_id,
+            "name" => "New Geometry", "visible" => true, "printable" => true))
+        @test only(shown["drawing_scene"]["items"])["owner_id"] == drawn_id
+        @test read(path) == hidden_bytes
     end
 end
 end

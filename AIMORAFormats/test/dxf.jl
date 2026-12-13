@@ -88,3 +88,32 @@ end
         @test_throws ArgumentError drawing(label(content, (0.0, 0.0), height))
     end
 end
+
+@testset "Independent layer flags and editable model strokes" begin
+    revision = repeat("d", 64)
+    line = DxfLine("line.a", "layer.a", "Construction", (0.0, 0.0), (40.0, 0.0))
+    arc = DxfArc("arc.b", "layer.b", "Edges", (0.0, 0.0), 10.0, 0.0, 90.0)
+    note = DxfText("text.c", "layer.b", "Edges", (0.0, 1.0), 3.5, "Panel")
+    items = DxfEntity[line, arc, note]
+    states = Dict(line.layer_id => DxfLayerState(true, false), arc.layer_id => DxfLayerState(false, true))
+    export_model(input; kwargs...) = write_dxf_entities(input, "model.a", revision; kwargs...)
+    for (pattern, name, segments) in ((:dash, "AIMORA_DASH", 2), (:dot, "AIMORA_DOT", 2),
+            (:dash_dot, "AIMORA_DASH_DOT", 4), (:solid, "CONTINUOUS", 0))
+        strokes = Dict(line.id => DxfStroke(pattern, 35), arc.id => DxfStroke(:solid))
+        output = export_model(items; layer_states = states, strokes)
+        @test export_model(reverse(items); layer_states = states, strokes) == output
+        @test occursin("2\r\nConstruction\r\n70\r\n0\r\n62\r\n7\r\n6\r\nCONTINUOUS\r\n290\r\n0\r\n", output)
+        @test occursin("2\r\nEdges\r\n70\r\n0\r\n62\r\n-7\r\n6\r\nCONTINUOUS\r\n1001\r\n", output)
+        @test occursin("3\r\n$name\r\n72\r\n65\r\n73\r\n$segments\r\n", output)
+        @test occursin("8\r\nConstruction\r\n6\r\n$name\r\n370\r\n35\r\n", output)
+        @test count("370\r\n", output) == 1
+        @test_throws ArgumentError export_model(items; strokes, max_bytes = 180)
+    end
+    @test_throws ArgumentError DxfStroke(:unsupported)
+    for weight in (-3, 0, 34, 212)
+        @test_throws ArgumentError DxfStroke(:dash, weight)
+    end
+    @test_throws ArgumentError export_model([line]; layer_states = states)
+    @test_throws ArgumentError export_model(items; strokes = Dict(note.id => DxfStroke(:dash)))
+    @test_throws ArgumentError export_model(items; strokes = Dict("missing" => DxfStroke(:dot)))
+end
