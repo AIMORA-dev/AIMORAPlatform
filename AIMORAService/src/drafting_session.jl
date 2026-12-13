@@ -251,10 +251,14 @@ function _drawing_symbol_geometry(symbol, state, level_of_detail, geometry_key)
 end
 
 function _drafting_equipment_caption(name, asset; electrical_only = false)
+    # Keep supplemental nameplate limits in the Inspector. In particular, two
+    # unlabelled kV values cannot distinguish conductor-earth and line ratings.
+    fixed = !isempty(_fixed_port_models(asset))
     values = [_drafting_engineering_value(property.value.quantity)
         for property in asset.common
         if property.value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} &&
-            (!electrical_only || startswith(string(property.path), "electrical."))]
+            ((!electrical_only && (!fixed || string(property.path) == "nameplate.output")) ||
+                startswith(string(property.path), "electrical."))]
     isempty(values) && return name
     return isempty(name) ? join(values, ", ") : name * " · " * join(values, ", ")
 end
@@ -841,11 +845,20 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             horizontal = iszero(mod(rotation.numerator, 180))
             below = horizontal && symbol.id in ("passive.resistor", "passive.inductor",
                 "network.cable", "switching.circuit_breaker", "power.busbar")
-            offset = below ? (-18, 19) : (14, 4)
+            scale = parse(Float64,string(projection.scale))
+            offset = below ? (-18, 19 * scale) : (14 * scale, 4)
             if symbol.id == "switching.circuit_breaker"
                 caption *= " · OPEN · visual only"
             elseif symbol.id in ("load.static", "power.busbar", "machine.induction_motor", "transformer.two_winding", "transformer.three_winding")
                 caption *= " · visual only"
+            end
+            # Stack generated labels beside vertical ways. A top-fed load leaves
+            # space below the symbol. Preserve explicit drawing labels above.
+            if (!horizontal && symbol.id == "network.cable") || asset.asset_type in _TRANSFORMER_TYPES
+                caption = replace(caption, " · " => "\n")
+            elseif symbol.id == "load.static" && mod(rotation.numerator, 360) == 180
+                offset = (-18, 19 * scale)
+                caption = replace(caption, " · " => "\n")
             end
             label_id = AIMORAProject.ProjectId(projection.identity.id.value * ".value_label")
             label = AIMORAProject.DrawingLabel(AIMORAProject.ObjectIdentity(label_id), view_id,
@@ -1466,7 +1479,7 @@ function _drafting_plan(session::DraftingSession, request)
         session.inline_updates && length(selection) == 1 && isempty(points) ||
             throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE", "Rating edits require one asset in an inline project."))
         if haskey(request["attributes"], "model_inputs")
-            return _transformer_edit(project, action, only(selection), request["attributes"]["model_inputs"])
+            return _equipment_model_edit(project, action, only(selection), request["attributes"]["model_inputs"])
         end
         if haskey(request["attributes"], "display_name")
             return AIMORAProject._plan_designator_edit(project, action, only(selection),
@@ -1476,6 +1489,9 @@ function _drafting_plan(session::DraftingSession, request)
             return AIMORAProject._plan_designator_edit(project, action, only(selection),
                 _required_string(request["attributes"], "designator"; maximum_bytes = 64))
         end
+        asset = AIMORAProject.canonical_asset(project, only(selection))
+        isempty(_fixed_port_models(asset)) ||
+            _nameplate_error("Use the equipment model inputs for this rating.")
         return AIMORAProject._plan_engineering_field_edit(project, action, only(selection),
             AIMORAProject.FieldPath(request["attributes"]["field"]), request["attributes"]["rating"])
     end
@@ -1486,7 +1502,7 @@ function _drafting_plan(session::DraftingSession, request)
     end
     merge_adjacent = get(request["attributes"], "merge_adjacent_vertices", false)
     merge_adjacent isa Bool || throw(ServiceError("INVALID_REQUEST", "Vertex merging must be a boolean."))
-    if operation in ("modify.move", "modify.rotate", "modify.rotate_quarter") && length(selection) == 1 &&
+    if operation in ("modify.move", "modify.rotate", "modify.rotate_quarter", "modify.scale") && length(selection) == 1 &&
         !any(key -> haskey(request["attributes"], key),
             ("endpoint_index", "path_vertex_index", "path_segment_index",
              "path_vertex_remove_index", "path_segment_move_index", "ellipse_axis_index", "arc_point_index"))
@@ -1500,7 +1516,16 @@ function _drafting_plan(session::DraftingSession, request)
             length(projections) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
                 "Choose one explicit projection; this asset has multiple representations in the active view."))
             projection = only(projections)
-            if operation != "modify.move"
+            if operation == "modify.scale"
+                length(points) == 1 && !isempty(projection.terminal_bindings) ||
+                    throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose equipment and a single size pivot."))
+                attributes = request["attributes"]
+                any(key -> haskey(attributes,key), ("factor_x","factor_y")) &&
+                    throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Use one proportional factor for a symbol."))
+                factor = AIMORAProject.parse_exact_decimal(_required_string(attributes, "factor"; maximum_bytes=4096))
+                return AIMORAProject.plan_projection_scale(project,action,projection,
+                    only(points),factor,_drafting_projection_terminal_offsets)
+            elseif operation != "modify.move"
                 length(points) == 1 || throw(ServiceError("INVALID_REQUEST",
                     "Equipment rotation requires one pivot point."))
                 isempty(projection.terminal_bindings) && throw(ServiceError("SEMANTIC_EDIT_REJECTED",
@@ -1749,8 +1774,8 @@ function _drafting_plan(session::DraftingSession, request)
         entry.kind in (:layout, :sheet) && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
         entry.kind == :conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
         entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
-        if entry.kind == :transformer
-            replay = [AIMORAProject._semantic_sld_command(action, i, "winding_history", c.patch)
+        if entry.kind == :equipment_model
+            replay = [AIMORAProject._semantic_sld_command(action, i, "model_history", c.patch)
                 for (i,c) in enumerate(commands)]
             return AIMORAProject._semantic_sld_plan(project, replay; physical_topology_changed =
                 any(c -> c.patch isa Union{AIMORAProject.AddGraphElementPatch,AIMORAProject.RemoveGraphElementPatch}, replay))
@@ -2294,7 +2319,7 @@ function _commit_drafting!(session::DraftingSession, request)
         elseif operation == "equipment.place" || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
             :equipment
         elseif operation == "inspector.change_rating"
-            haskey(request["attributes"], "model_inputs") ? :transformer : :rating
+            haskey(request["attributes"], "model_inputs") ? :equipment_model : :rating
         else
             :drawing
         end
@@ -2347,6 +2372,18 @@ function _commit_drafting!(session::DraftingSession, request)
         )
         merge!(result, _drafting_study_description(revision.project))
         result["equipment"] = _drafting_equipment_rows(revision.project, view_id)
+        if operation == "equipment.place"
+            result["selected_equipment_id"] = only(c.patch.asset.identity.id.value for c in plan.commands
+                if c.patch isa AIMORAProject.AddAssetPatch)
+        elseif operation in ("modify.move","modify.scale","modify.rotate","modify.rotate_quarter","edit.undo","edit.redo")
+            changed = [c.patch.record for c in plan.commands if c.patch isa AIMORAProject.ReplaceDrawingRecordPatch &&
+                c.patch.record isa AIMORAProject.DrawingProjection && c.patch.record.view == view_id]
+            if length(changed) == 1
+                id = only(changed).identity.id.value
+                row = findfirst(item -> item["projection_id"] == id,result["equipment"])
+                isnothing(row) || (result["selected_equipment_id"] = result["equipment"][row]["owner_id"])
+            end
+        end
         sheet_history = operation == "edit.undo" ? last(session.history.undo).kind == :sheet :
             operation == "edit.redo" && last(session.history.redo).kind == :sheet
         if history_kind == :sheet || sheet_history || view_id != session.view

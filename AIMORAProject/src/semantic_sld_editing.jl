@@ -564,21 +564,46 @@ function plan_projection_rotation(project::CanonicalProject, action::ProjectId,
     return _plan_attached_projection(project, action, projection, replacement, resolve_offsets(project, replacement))
 end
 
+"""Resize one drawing representation and its attached leads without changing the equipment."""
+function plan_projection_scale(project::CanonicalProject, action::ProjectId,
+    projection::DrawingProjection, pivot::DrawingCoordinate, factor::ExactDecimal, resolve_offsets)
+    factor.coefficient > 0 || _semantic_fail(:invalid_projection_scale, "Symbol size requires a positive factor.")
+    exact_rational(factor) == ExactRational(1) && _semantic_fail(:noop_projection_edit, "The size is unchanged.")
+    scale = _drafting_decimal_product(projection.scale,factor)
+    replacement = DrawingProjection(projection.identity,projection.view,projection.semantic_projection,
+        projection.layer,_scaled_drafting_point(projection.position,pivot,factor),projection.rotation_degrees,
+        scale,projection.provenance; terminal_bindings=collect(projection.terminal_bindings))
+    return _plan_attached_projection(project,action,projection,replacement,resolve_offsets(project,replacement))
+end
+
 # Bound equipment captions follow the symbol. Off-sheet references stay at the sheet edge.
 function _attached_captions(project, projection, replacement)
-    projection.position == replacement.position && return DrawingLabel[]
+    projection.position == replacement.position && projection.scale == replacement.scale && return DrawingLabel[]
     owners = [item.semantic_owner for item in project.graphs.view_projections
         if item.identity.id == projection.semantic_projection]
     length(owners) == 1 || return DrawingLabel[]
     owner = only(owners)
-    diff(a, b) = _drafting_coordinate_sum(a, ExactDecimal(-b.coefficient, b.exponent))
-    delta = DrawingCoordinate(diff(replacement.position.x, projection.position.x),
-        diff(replacement.position.y, projection.position.y))
+    labels = [label for label in project.drawings.labels if label.view == projection.view &&
+        label.bound_owner == owner && label.bound_field in ("designator", "nameplate", "electrical_values")]
+    isempty(labels) && return DrawingLabel[]
+    representations = Set(item.identity.id for item in project.graphs.view_projections
+        if item.semantic_owner == owner)
+    any(other -> other.view == projection.view && other.identity.id != projection.identity.id &&
+        other.semantic_projection in representations, project.drawings.projections) &&
+        _semantic_fail(:ambiguous_projection_caption,
+            "The same equipment appears twice in this view. Resolve the shared captions before moving or sizing it.")
+    function number(value)
+        q = exact_rational(value)
+        return q.numerator // q.denominator
+    end
+    ratio = number(replacement.scale) / number(projection.scale)
+    anchored(x,old,new) = number(new) + (number(x) - number(old)) * ratio
+    anchor(point) = DrawingCoordinate(anchored(point.x,projection.position.x,replacement.position.x),
+        anchored(point.y,projection.position.y,replacement.position.y))
     return [DrawingLabel(label.identity, label.view, label.layer,
-        translate_drawing_coordinate(label.anchor, delta), label.text, label.provenance;
+        anchor(label.anchor), label.text, label.provenance;
         style = label.style, bound_owner = owner, bound_field = label.bound_field)
-        for label in project.drawings.labels if label.view == projection.view &&
-            label.bound_owner == owner && label.bound_field in ("designator", "nameplate", "electrical_values")]
+        for label in labels]
 end
 
 function _plan_attached_projection(project, action, projection, replacement, terminal_offsets)
@@ -603,6 +628,16 @@ function _plan_attached_projection(project, action, projection, replacement, ter
             "The registered visual anchor for terminal $(terminal_id.value) is required to move its route.")
         terminal = translate_drawing_coordinate(replacement.position, offset)
         first(route.points) == terminal && continue
+        if replacement.scale != projection.scale
+            # Keep the first lead on its original side of the adjacent bend or junction.
+            previous, adjacent = route.points[1], route.points[2]
+            component(a,b,c) = (exact_rational(b) - exact_rational(a)) *
+                (exact_rational(b) - exact_rational(c))
+            travel = component(previous.x, adjacent.x, terminal.x) +
+                component(previous.y, adjacent.y, terminal.y)
+            travel.numerator > 0 || _semantic_fail(:invalid_scaled_lead,
+                "Sizing would collapse or reverse the lead at $(terminal_id.value). Choose a smaller factor or move its bend first.")
+        end
         updated_route = _route_with_moved_terminal(route, terminal)
         push!(commands, _semantic_sld_command(action, length(commands) + 1,
             "route", ReplaceDrawingRecordPatch(updated_route)))

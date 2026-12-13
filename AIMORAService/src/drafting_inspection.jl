@@ -29,7 +29,7 @@ end
 function _drafting_rating_history_available(entries, asset_id)
     isempty(entries) && return false
     entry = last(entries)
-    if entry.kind == :transformer
+    if entry.kind == :equipment_model
         return any(c -> c.patch isa Union{AIMORAProject.SetAssetCommonPropertyPatch,
             AIMORAProject.UnsetAssetCommonPropertyPatch} && c.patch.owner.value == asset_id, entry.forward)
     end
@@ -99,7 +99,9 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         end
     end
     model = _transformer_model(asset)
+    options = _fixed_port_models(asset)
     for property in asset.common
+        isempty(options) || continue
         !isnothing(model) && startswith(string(property.path), "nameplate.") && continue
         value = property.value
         value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} || continue
@@ -141,7 +143,18 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     choices = Dict{String,Vector{_DraftingInspection.InspectionChoice}}()
     tables = Dict{String,Any}()
     if !isnothing(model)
+        # Parent catalogue identities can differ from the selected winding model.
+        for (path, label, value) in general
+            if path in ("asset.type", "asset.catalogue")
+                push!(fields["provenance_audit"], (path, "Parent " * lowercase(label), value))
+            end
+        end
+        filter!(item -> first(item) ∉ ("asset.type", "asset.catalogue"), general)
         _transformer_fields!(fields, choices, tables, editable_ratings, asset, model, session.inline_updates)
+        options = [option["id"] == model["id"] ? model : option
+            for option in _placement_models(model["catalog"], true)]
+    elseif !isempty(options)
+        _fixed_port_fields!(fields, choices, editable_ratings, project, asset, options, session.inline_updates)
     end
     conventions = _drawing_convention_choices(asset)
     if session.inline_updates && length(conventions) > 1
@@ -151,7 +164,8 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         push!(editable_ratings, key)
     end
     document = _drafting_inspection_sections(session, identity, equipment_class, fields, editable_ratings; choices, tables)
-    haskey(choices, "model.id") && (document["model_options"] = _transformer_previews())
+    haskey(choices, "model.id") && (document["model_options"] = _model_previews(options;
+        projection = project.drawings.projections[projection_index]))
     return document
 end
 
@@ -259,7 +273,10 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
     owners = String[]
     if operation == "inspector.change_rating"
         edits = request["edits"]
-        if !isempty(edits) && all(e -> e["path"] == "model.id" || startswith(e["path"], "nameplate."), edits)
+        asset = AIMORAProject.canonical_asset(session.revision.project,AIMORAProject.ProjectId(asset_id))
+        fixed = !isempty(_fixed_port_models(asset))
+        if !isempty(edits) && all(e -> e["path"] in ("model.id", "model.version") || startswith(e["path"], "nameplate.") ||
+                (fixed && startswith(e["path"],"rating.")), edits)
             attributes["model_inputs"] = edits
         else
             length(edits) == 1 || throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE",

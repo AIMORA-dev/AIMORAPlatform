@@ -66,6 +66,19 @@ using Dates
     @test apply_semantic_sld_edit!(transaction, placement) === transaction
     @test transaction.working == placed
 
+    function scale_projection(factor)
+        AIMORAProject.plan_projection_scale(placed, ProjectId("action.scale_projection"),
+            drawing_projection, drawing.coordinate("45", "15"), parse_exact_decimal(factor),
+            (_, _) -> nothing)
+    end
+    resized = scale_projection("1.5")
+    @test !resized.physical_topology_changed
+    larger = replay_commands(placed, collect(resized.commands))
+    scaled = only(item for item in larger.drawings.projections if item.identity == drawing_projection.identity)
+    @test scaled.position == drawing.coordinate("60", "30")
+    @test scaled.scale == parse_exact_decimal("1.5")
+    @test project_physics_hash(larger) == project_physics_hash(placed)
+
     removal = plan_projection_removal(
         placed,
         ProjectId("action.remove_projection"),
@@ -103,6 +116,16 @@ using Dates
             AddDrawingRecordPatch(second_drawing_projection),
         ),
     ])
+
+    caption = DrawingLabel(ObjectIdentity(ProjectId("drawing.label.bus_MV.tag")),
+        drawing.model_view.identity.id, drawing.layer.identity.id, drawing.coordinate("62", "32"),
+        "MV", drawing.provenance; bound_owner = placed_asset.identity.id, bound_field = "designator")
+    attach_tag(project) = replay_commands(project, [ProjectCommand(ProjectId("command.add_bus_tag"),
+        AddDrawingRecordPatch(caption))])
+    @test only(AIMORAProject._attached_captions(attach_tag(placed), drawing_projection, scaled)).anchor ==
+        drawing.coordinate("70.5", "40.5")
+    @test_throws SemanticValidationError AIMORAProject._attached_captions(
+        attach_tag(multi_view), drawing_projection, scaled)
 
     junction = GraphNode(
         ObjectIdentity(ProjectId("node.bus_tie")),

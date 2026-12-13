@@ -120,9 +120,10 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
         "Choose individual equipment with typed terminals."))
     spec = (ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS)[entry]
     model = nothing
-    if spec.symbol == _TWO_WINDING
-        model = get(_TRANSFORMER_MODELS, get(attrs, "model_id", _TWO_WINDING), nothing)
-        !isnothing(model) && model["catalog"] == entry &&
+    options = _placement_models(entry,ac)
+    if !isempty(options)
+        model = get(_EQUIPMENT_MODELS, get(attrs, "model_id", first(options)["id"]), nothing)
+        !isnothing(model) && model in options &&
             get(attrs, "model_version", model["version"]) == model["version"] ||
             _transformer_error("Select a model and version from this equipment family.")
     elseif any(key -> haskey(attrs, key), ("model_id", "model_version", "model_inputs"))
@@ -150,7 +151,9 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     declaration = nothing
     existing = findfirst(item -> item.identity == schema, current.registry.schemas)
     if isnothing(existing) || any(field -> field.name == "display_name", current.registry.schemas[existing].fields)
-        push!(fields, project.CanonicalField("display_name", spec.label))
+        # A user-editable name survives winding-model changes.
+        label = !isnothing(model) && model["family"] == "transformer" ? "Power transformer" : spec.label
+        push!(fields, project.CanonicalField("display_name", label))
     end
     if isnothing(existing)
         declaration = project.SemanticSchema(schema,
@@ -164,10 +167,18 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     if !isnothing(model)
         inputs = get(attrs, "model_inputs", Dict{String,Any}())
         inputs isa AbstractDict && all(kv -> first(kv) isa String &&
-            (first(kv) == "nameplate.loading" ? last(kv) isa AbstractVector : last(kv) isa AbstractString), inputs) ||
+            (haskey(_WINDING_TABLES,first(kv)) ? last(kv) isa AbstractVector : last(kv) isa AbstractString), inputs) ||
             _transformer_error("Use text for scalar inputs and a row table for winding loads.")
-        desired = Dict(string(prop.path) => prop for prop in _transformer_properties(model, source))
-        _transformer_inputs!(desired, inputs, model, model)
+        desired = Dict(string(prop.path) => prop for prop in _model_properties(model, source))
+        if model["family"] == "transformer"
+            _transformer_inputs!(desired, inputs, model, model)
+        else
+            for property in properties
+                desired[string(property.path)] = property
+            end
+            empty!(properties)
+            _fixed_port_inputs!(desired,inputs,model,model;placement=true)
+        end
         append!(properties, [desired[key] for key in sort!(collect(keys(desired)))])
     end
     asset = project.CanonicalAsset(owner, _authoring_type(spec.model), properties,
@@ -206,10 +217,14 @@ function _drafting_equipment_library(session::DraftingSession; view_id = session
         id = entry["id"]
         reason = _placement_reason(session, current, view, layer, id, ac)
         row = Dict{String,Any}("available" => isempty(reason), "reason" => reason)
-        _equipment_preview!(row, entry["symbol_id"])
-        if ac && id == _TRANSFORMER_MODELS[_TWO_WINDING]["catalog"]
-            row["models"] = _transformer_previews()
+        spec = get(ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS, id, nothing)
+        if !isnothing(spec) && isempty(reason)
+            row["terminals"] = collect(spec.terminals)
+            row["snap_role"] = first(spec.terminals)
         end
+        _equipment_preview!(row, entry["symbol_id"])
+        models = _placement_models(id,ac)
+        isempty(models) || (row["models"] = _model_previews(models))
         previews[id] = row
     end
     return previews
@@ -218,7 +233,18 @@ end
 function _equipment_preview!(row, symbol_id)
     symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
     if !isnothing(symbol)
-        geometry, _ = _drawing_symbol_geometry(symbol, symbol.default_state, "detail", UInt64(1))
+        signature = join((symbol.id, symbol.canonical_hash, symbol.default_state, "detail"), "\0")
+        key = parse(UInt64, bytes2hex(SHA.sha256(codeunits(signature)))[1:16]; base=16)
+        geometry, _ = _drawing_symbol_geometry(symbol, symbol.default_state, "detail", key)
+        if haskey(row,"terminals")
+            row["geometry_id"] = geometry["geometry_id"]
+            row["symbol_id"] = symbol.id
+            row["content_sha256"] = symbol.canonical_hash
+            row["terminal_points"] = [begin
+                pin = only(port for port in symbol.ports if port.id == role)
+                [Float64(pin.position.x.value), Float64(pin.position.y.value)]
+            end for role in row["terminals"]]
+        end
         bounds = symbol.bounds
         row["geometry"] = geometry["primitives"]
         row["bounds"] = Float64[point.x.value for point in (bounds.minimum, bounds.maximum)]

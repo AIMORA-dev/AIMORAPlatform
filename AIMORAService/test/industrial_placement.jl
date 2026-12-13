@@ -47,12 +47,18 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
             table = [Dict("row_id"=>"load-1","primary"=>"0.63","secondary"=>"0.53","tertiary"=>"0.1")]
             attrs["model_inputs"]["nameplate.loading"] = table
             placed = place()
+            caption = only(get(item, "text", "") for item in placed["drawing_scene"]["items"]
+                if occursin("Tertiary 0.23 kV 100 kVA", get(item,"text","")))
+            @test endswith(caption, "\nvisual only")
+            @test !occursin("Primary", caption) && !occursin("Secondary", caption)
             ids = Set(row["owner_id"] for row in opened["equipment"])
             row = only(filter(row -> !(row["owner_id"] in ids), placed["equipment"]))
             symbol = only(filter(item -> item["owner_id"] == row["owner_id"],
                 placed["drawing_scene"]["symbol_instances"]))
             document = send("inspector.describe", Dict("project_id"=>pid, "view_id"=>view,
                 "asset_id"=>row["owner_id"], "projection_id"=>symbol["projection_id"]))
+            @test document["values"]["asset.display_name"]["value"] == "Power transformer"
+            @test document["values"]["model.id"]["value"] == "transformer.three_winding"
             @test document["values"]["nameplate.loading"]["value"] == table
             @test document["values"]["model.definition_sha256"]["value"] == model["definition_sha256"]
             pins = symbol["electrical_ports"]
@@ -143,7 +149,7 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
         @test connections["asset.w21.from"] == "node.feed"
         @test connections["asset.w21.to"] == "node.panel"
         for (owner, metres) in (("asset.w21",85), (cable,100))
-            quantity = only(canonical_asset(project, ProjectId(owner)).common).value.quantity
+            quantity = only(item for item in canonical_asset(project, ProjectId(owner)).common if string(item.path) == "electrical.length").value.quantity
             @test quantity.unit == UnitId("m")
             @test AIMORAProject.exact_rational(quantity.value) == ExactRational(metres)
         end

@@ -85,4 +85,76 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
         send("project.close", Dict("project_id" => pid))
     end
 end
+
+@testset "Discrete R1 retains resistance across nameplate edits in a connected circuit" begin
+    mktempdir() do root
+        path = joinpath(root,"discrete.aimora.yaml")
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint = joinpath(root,"circuit.sock"),
+            session_token = repeat("a",64), allowed_roots = [root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:req)),method,args).result
+        current = send("project.create",Dict("path"=>path,"mode"=>"circuit","name"=>"Discrete series RLC"))
+        pid = current["project_id"]
+        view = current["drawing_view_id"]
+        function edit(operation, ids, points, attributes=Dict())
+            current = send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>current["revision"],
+                "transaction_id"=>string(gensym(:op)),"operation"=>operation,"semantic_ids"=>ids,
+                "points"=>points,"attributes"=>attributes))
+            @test current["status"] == "accepted"
+        end
+        for (symbol,point) in (("power.step_voltage_source",[100,200]), ("passive.resistor",[220,100]),
+                ("passive.inductor",[380,100]), ("passive.shunt_capacitor",[500,200]), ("power.ground",[300,400]))
+            family = "aimora://catalog/system/$symbol@1.0.0"
+            edit("equipment.place",[family],[point],Dict("catalog_id"=>family))
+        end
+        function pin(tag,role)
+            row = only(r for r in current["equipment"] if r["name"] == tag)
+            instance = only(i for i in current["drawing_scene"]["symbol_instances"] if i["owner_id"] == row["owner_id"])
+            return only(t for t in instance["electrical_ports"] if endswith(t["id"], "." * role))
+        end
+        for (from,to) in ((("V1","positive"),("R1","in")), (("R1","out"),("L1","in")),
+                (("L1","out"),("C1","bus")), (("C1","return"),("V1","negative")))
+            a,b = pin(from...), pin(to...)
+            vertices = [a["point"],b["point"]]
+            from == ("C1","return") && insert!(vertices,2,[300,300])
+            edit("conductor.connect",[a["id"],b["id"]],vertices)
+        end
+        tap = only(t for s in current["drawing_scene"]["symbol_instances"]
+            for t in s["electrical_ports"] if get(t,"label","") == "Junction" && t["point"] == [300,300])
+        ground = pin("G1","connection")
+        edit("conductor.connect",[tap["id"],ground["id"]],[tap["point"],ground["point"]])
+        @test current["can_run_transient"]
+        row = only(r for r in current["equipment"] if r["name"] == "R1")
+        identity = Dict("project_id"=>pid,"asset_id"=>row["owner_id"])
+        function change(pairs...)
+            doc = send("inspector.describe",merge(identity,Dict("view_id"=>view,
+                "projection_id"=>row["projection_id"])))
+            return send("inspector.commit",merge(identity,Dict("base_revision"=>doc["revision"],
+                "edits"=>[Dict("path"=>k,"value"=>v) for (k,v) in pairs])))
+        end
+        destination = get(ENV,"AIMORA_RLC_TRACE_DIRECTORY","")
+        traces = isempty(destination) ? nothing : mktempdir(destination; prefix="discrete-",cleanup=false)
+        function run_case(label,revision)
+            trace = send("study.run",Dict("project_id"=>pid,"base_revision"=>revision))
+            isnothing(traces) || write(joinpath(traces,label * ".json"),JSON3.write(trace))
+            return trace
+        end
+        baseline = run_case("linear",current["revision"])
+        rated = change("model.id"=>"resistor.rated_linear","nameplate.dissipation"=>"2")
+        @test_throws ServiceError run_case("stale",current["revision"])
+        same = run_case("rated",rated["drawing_revision"])
+        @test all(same[k] == baseline[k] for k in ("time_s","current","voltage"))
+        doubled = change("rating.electrical.resistance"=>"3.1622")
+        trial = run_case("doubled",doubled["drawing_revision"])
+        for key in ("current","voltage")
+            @test 0 < maximum(abs,trial[key]["values"]) < maximum(abs,baseline[key]["values"])
+        end
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>doubled["drawing_revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        opened = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        pid = opened["project_id"]
+        saved = run_case("reopened",opened["revision"])
+        @test all(saved[k] == trial[k] for k in ("time_s","current","voltage"))
+        send("project.close",Dict("project_id"=>pid))
+    end
+end
 end
