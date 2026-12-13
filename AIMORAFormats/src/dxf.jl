@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 export DxfText, dxf_plain_text, DxfCircle, DxfArc, DxfEllipse, DxfEntity, DxfLine, DxfPolyline, write_dxf_lines, write_dxf_entities
-export DxfLayerState, DxfStroke
+export DxfLayerState, DxfStroke, DxfBlock, DxfInsert
 
 struct DxfLayerState
     visible::Bool
@@ -110,7 +110,29 @@ function _dxf_geometry(pair, label::DxfText)
     pair(100, "AcDbText")
 end
 
-const DxfEntity = Union{DxfText,DxfLine,DxfPolyline,DxfCircle,DxfArc,DxfEllipse}
+const DxfMember = Union{DxfText,DxfLine,DxfPolyline,DxfCircle,DxfArc,DxfEllipse}
+
+"""Reusable geometry in original drawing coordinates, relative to a named base point."""
+struct DxfBlock
+    id::String
+    name::String
+    base::NTuple{2,Float64}
+    members::Vector{DxfMember}
+end
+
+"""Translation-only model placement of a shared definition."""
+struct DxfInsert
+    id::String
+    layer_id::String
+    layer::String
+    block_id::String
+    point::NTuple{2,Float64}
+end
+
+const DxfEntity = Union{DxfMember,DxfInsert}
+_dxf_kind(::DxfInsert) = "INSERT"
+_validate_dxf_geometry(item::DxfInsert) = all(isfinite, item.point) ||
+    throw(ArgumentError("DXF insertion point must be finite."))
 
 _dxf_kind(::DxfLine) = "LINE"
 _dxf_kind(::DxfPolyline) = "LWPOLYLINE"
@@ -212,6 +234,7 @@ write_dxf_lines(lines::AbstractVector{DxfLine}, view::String, revision::String; 
 function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String, revision::String;
     layer_states::AbstractDict{String,DxfLayerState} = Dict{String,DxfLayerState}(),
     strokes::AbstractDict{String,DxfStroke} = Dict{String,DxfStroke}(),
+    blocks::AbstractVector{DxfBlock} = DxfBlock[],
     max_bytes::Int = 4 * 1024 * 1024)
     _dxf_identity(view)
     occursin(r"\A[0-9a-f]{64}\z", revision) || throw(ArgumentError("Invalid DXF revision."))
@@ -219,10 +242,31 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
     layers = Dict{String,Tuple{String,String}}()
     ids = Set{String}()
     layer_names = Dict{String,String}()
-    for entity in entities
+    definitions = Dict{String,String}()
+    names = Set{String}()
+    total = length(entities)
+    for block in blocks
+        total += 1 + length(block.members)
+        total <= 65535 || throw(ArgumentError("Too many DXF block records."))
+        _dxf_identity(block.id)
+        !haskey(definitions, block.id) && !(uppercase(block.name) in names) &&
+            1 <= ncodeunits(block.name) <= 255 && strip(block.name) == block.name &&
+            occursin(r"\A[A-Za-z0-9_. -]+\z", block.name) ||
+            throw(ArgumentError("Invalid or ambiguous DXF block name or identity."))
+        !isempty(block.members) && all(isfinite, block.base) ||
+            throw(ArgumentError("DXF blocks require members and a finite base point."))
+        # Layer 0 would inherit the insertion layer instead of the member's own flags.
+        any(member -> member.layer == "0", block.members) &&
+            throw(ArgumentError("Rename block member layer 0 before export."))
+        definitions[block.id] = block.name
+        push!(names, uppercase(block.name))
+    end
+    Set(item.block_id for item in entities if item isa DxfInsert) == keys(definitions) ||
+        throw(ArgumentError("DXF block references and definitions must match."))
+    for entity in Iterators.flatten((entities, (member for block in blocks for member in block.members)))
         _dxf_identity(entity.id)
         _dxf_identity(entity.layer_id)
-        entity.id in ids && throw(ArgumentError("Duplicate DXF entity identity."))
+        (entity.id in ids || haskey(definitions, entity.id)) && throw(ArgumentError("Duplicate DXF entity identity."))
         push!(ids, entity.id)
         name = entity.layer
         1 <= ncodeunits(name) <= 255 && strip(name) == name &&
@@ -232,7 +276,7 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
         get!(layers, uppercase(name), entry) == entry &&
             get!(layer_names, entity.layer_id, name) == name ||
             throw(ArgumentError("Ambiguous DXF layer name or identity."))
-        entity isa DxfText && haskey(strokes, entity.id) &&
+        entity isa Union{DxfInsert,DxfText} && haskey(strokes, entity.id) &&
             throw(ArgumentError("Stroke overrides require geometry."))
         _validate_dxf_geometry(entity)
     end
@@ -247,10 +291,11 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
         position(io) <= max_bytes || throw(ArgumentError("DXF output exceeds its byte limit."))
     end
     handle = Ref(16)
-    function record(kind, subclass)
+    function record(kind, subclass, owner = nothing)
         pair(0, kind)
         pair(5, string(handle[], base = 16))
         handle[] += 1
+        isnothing(owner) || pair(330, owner)
         pair(100, subclass)
     end
     function table(name, count)
@@ -312,22 +357,72 @@ function write_dxf_entities(entities::AbstractVector{<:DxfEntity}, view::String,
         pair(1000, id)
     end
     pair(0, "ENDTAB")
+    ordered = sort(collect(blocks); by = block -> block.id)
+    owners = Dict{String,String}()
+    if !isempty(ordered)
+        table("BLOCK_RECORD", length(ordered))
+        for block in ordered
+            owners[block.id] = string(handle[], base = 16)
+            record("BLOCK_RECORD", "AcDbSymbolTableRecord")
+            pair(100, "AcDbBlockTableRecord")
+            pair(2, block.name)
+        end
+        pair(0, "ENDTAB")
+    end
     pair(0, "ENDSEC")
-    pair(0, "SECTION")
-    pair(2, "ENTITIES")
-    for entity in sort(collect(entities); by = item -> item.id)
-        record(_dxf_kind(entity), "AcDbEntity")
+    function metadata(values)
+        pair(1001, "AIMORA")
+        for value in values
+            pair(1000, value)
+        end
+    end
+    function emit(entity, owner = nothing)
+        record(_dxf_kind(entity), "AcDbEntity", owner)
         pair(8, entity.layer)
         if haskey(strokes, entity.id)
             stroke = strokes[entity.id]
             pair(6, first(_DXF_PATTERNS[stroke.pattern]))
             isnothing(stroke.weight) || pair(370, stroke.weight)
         end
-        _dxf_geometry(pair, entity)
-        pair(1001, "AIMORA")
-        for value in (entity.id, entity.layer_id, view, revision)
-            pair(1000, value)
+        if entity isa DxfInsert
+            pair(100, "AcDbBlockReference")
+            pair(2, definitions[entity.block_id])
+            pair(10, entity.point[1])
+            pair(20, entity.point[2])
+        else
+            _dxf_geometry(pair, entity)
         end
+        metadata((entity.id, entity.layer_id, view, revision))
+        entity isa DxfInsert && pair(1000, entity.block_id)
+    end
+    if !isempty(ordered)
+        pair(0, "SECTION")
+        pair(2, "BLOCKS")
+        for block in ordered
+            owner = owners[block.id]
+            record("BLOCK", "AcDbEntity", owner)
+            pair(8, "0")
+            pair(100, "AcDbBlockBegin")
+            pair(2, block.name)
+            pair(70, 0)
+            pair(10, block.base[1])
+            pair(20, block.base[2])
+            pair(3, block.name)
+            pair(1, "")
+            metadata((block.id, view, revision))
+            for member in sort(block.members; by = item -> item.id)
+                emit(member, owner)
+            end
+            record("ENDBLK", "AcDbEntity", owner)
+            pair(8, "0")
+            pair(100, "AcDbBlockEnd")
+        end
+        pair(0, "ENDSEC")
+    end
+    pair(0, "SECTION")
+    pair(2, "ENTITIES")
+    for entity in sort(collect(entities); by = item -> item.id)
+        emit(entity)
     end
     pair(0, "ENDSEC")
     pair(0, "EOF")

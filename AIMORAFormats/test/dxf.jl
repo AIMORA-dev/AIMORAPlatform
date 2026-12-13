@@ -117,3 +117,30 @@ end
     @test_throws ArgumentError export_model(items; strokes = Dict(note.id => DxfStroke(:dash)))
     @test_throws ArgumentError export_model(items; strokes = Dict("missing" => DxfStroke(:dot)))
 end
+
+@testset "Shared editable block geometry and translation-only references" begin
+    line = DxfLine("member.a", "layer.a", "Detail", (2, 4), (7, 9))
+    label = DxfText("member.b", "layer.b", "Notes", (2, 3), 2.5, "T1")
+    frame = DxfBlock("block.a", "Frame", (2, 3), [line, label])
+    a = DxfInsert("insert.a", "layer.c", "Plan", frame.id, frame.base)
+    b = DxfInsert("insert.b", "layer.c", "Plan", frame.id, (20, 40))
+    render(items, blocks; kwargs...) = write_dxf_entities(items, "view.a", repeat("f", 64); blocks, kwargs...)
+    drawing = render([a, b], [frame])
+    @test drawing == render([b, a], [DxfBlock(frame.id, frame.name, frame.base, [label, line])])
+    for (kind, n) in (("BLOCK", 1), ("ENDBLK", 1), ("INSERT", 2), ("LINE", 1), ("TEXT", 1))
+        @test count("\r\n0\r\n$kind\r\n", drawing) == n
+    end
+    @test occursin("Frame\r\n70\r\n0\r\n10\r\n2.0\r\n20\r\n3.0", drawing)
+    @test count("1000\r\nblock.a\r\n", drawing) == 3
+    @test_throws ArgumentError render([a], DxfBlock[])
+    @test_throws ArgumentError render([line], [frame])
+    @test_throws ArgumentError render(DxfEntity[a, line], [frame])
+    @test_throws ArgumentError render([a], [frame]; strokes = Dict(a.id => DxfStroke(:dot)))
+    @test_throws ArgumentError render([a], [frame]; max_bytes = 100)
+    for bad in (DxfBlock(frame.id, "*Model_Space", frame.base, [line]),
+        DxfBlock(frame.id, "Frame", (Inf, 0), [line]),
+        DxfBlock(frame.id, "Frame", frame.base, DxfLine[]),
+        DxfBlock(frame.id, "Frame", frame.base, [DxfLine("a", "layer.a", "0", line.start, line.stop)]))
+        @test_throws ArgumentError render([a], [bad])
+    end
+end

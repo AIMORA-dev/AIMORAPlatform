@@ -82,28 +82,57 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
     # Older clients cannot tell the user that hidden geometry will be included.
     include_layer_states = get(parameters, "dxf_layer_states", false)
     include_layer_states isa Bool || throw(ServiceError("INVALID_REQUEST", "Expected a Boolean layer option."))
+    include_blocks = get(parameters, "dxf_blocks", false)
+    include_blocks isa Bool || throw(ServiceError("INVALID_REQUEST", "Expected a Boolean block option."))
     formats = AIMORAProject.AIMORAFormats
     layers = Dict(layer.identity.id => layer for layer in drawings.layers if layer.document == view.document)
     styles = Dict(style.identity.id => style for style in drawings.styles if style.document == view.document)
     layer_states = Dict{String,formats.DxfLayerState}()
     strokes = Dict{String,formats.DxfStroke}()
     entities = formats.DxfEntity[]
+    members = Dict{AIMORAProject.ProjectId,Vector{formats.DxfMember}}()
+    blocks = formats.DxfBlock[]
     rejected = String[]
     limit = session.limits.max_semantic_ids
+    reserved = 0
     function reserve_item()
-        length(entities) + length(rejected) < limit ||
+        reserved < limit ||
             throw(ServiceError("RESOURCE_TOO_LARGE", "Too many drawing items for DXF export."))
+        reserved += 1
+    end
+    # Discover placements first. A definition's records may precede the insertion
+    # and hidden members are absent from the expanded display scene.
+    if include_blocks
+        for item in drawings.entities
+            item.container == session.view && !isnothing(item.block_definition) || continue
+            haskey(members, item.block_definition) && continue
+            reserve_item()
+            members[item.block_definition] = formats.DxfMember[]
+        end
     end
     for entity in drawings.entities
-        entity.container == session.view || continue
+        target = entity.container == session.view ? entities : get(members, entity.container, nothing)
+        isnothing(target) && continue
         reserve_item()
         layer = layers[entity.layer]
+        if !isnothing(entity.block_definition)
+            if include_blocks && entity.container == session.view && entity.kind.value == "entity.block" &&
+                    length(entity.points) == 1 && isnothing(entity.style) &&
+                    (include_layer_states || (layer.visible && layer.printable))
+                layer_states[entity.layer.value] = formats.DxfLayerState(layer.visible, layer.printable)
+                push!(entities, formats.DxfInsert(entity.identity.id.value, entity.layer.value,
+                    layer.name, entity.block_definition.value, _dxf_point(only(entity.points))))
+            else
+                push!(rejected, entity.identity.id.value)
+            end
+            continue
+        end
         is_line = entity.kind.value == "entity.line" && length(entity.points) == 2
         is_path = entity.kind.value == "entity.polyline" && 2 <= length(entity.points) <= 65535
         is_curve = (entity.kind.value == "entity.circle" && length(entity.points) == 2) ||
             (entity.kind.value == "entity.arc" && length(entity.points) == 3) ||
             (entity.kind.value == "entity.ellipse" && length(entity.points) in (2, 3))
-        if !(is_line || is_path || is_curve) || !isnothing(entity.block_definition) ||
+        if !(is_line || is_path || is_curve) ||
                 (!include_layer_states && !(layer.visible && layer.printable))
             push!(rejected, entity.identity.id.value)
             continue
@@ -122,11 +151,11 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         end
         identity = (entity.identity.id.value, entity.layer.value, layer.name)
         if is_line
-            push!(entities, formats.DxfLine(identity...,
+            push!(target, formats.DxfLine(identity...,
                 _dxf_point(entity.points[1]), _dxf_point(entity.points[2])))
         elseif is_curve
             try
-                push!(entities, _dxf_curve(entity, identity))
+                push!(target, _dxf_curve(entity, identity))
             catch err
                 err isa Union{ArgumentError,AIMORAProject.SemanticValidationError} || rethrow()
                 push!(rejected, entity.identity.id.value)
@@ -137,11 +166,12 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
                 push!(rejected, entity.identity.id.value)
                 continue
             end
-            push!(entities, formats.DxfPolyline(identity..., points))
+            push!(target, formats.DxfPolyline(identity..., points))
         end
     end
     for label in drawings.labels
-        label.view == session.view || continue
+        target = label.view == session.view ? entities : get(members, label.view, nothing)
+        isnothing(target) && continue
         reserve_item()
         layer = layers[label.layer]
         if !isnothing(label.style) || !isnothing(label.bound_owner) || !formats.dxf_plain_text(label.text) ||
@@ -151,18 +181,25 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
         end
         layer_states[label.layer.value] = formats.DxfLayerState(layer.visible, layer.printable)
         # Studio's default 10 pt expressed as nominal millimetres, independent of screen DPI.
-        push!(entities, formats.DxfText(label.identity.id.value, label.layer.value, layer.name,
+        push!(target, formats.DxfText(label.identity.id.value, label.layer.value, layer.name,
             _dxf_point(label.anchor), 10 * 25.4 / 72, label.text))
+    end
+    for block in drawings.blocks
+        id = block.identity.id
+        haskey(members, id) || continue
+        push!(blocks, formats.DxfBlock(id.value, block.name, _dxf_point(block.base_point), members[id]))
     end
     for collection in (drawings.routes, drawings.projections,
         drawings.groups, drawings.selection_sets)
         for record in collection
-            record.view == session.view || continue
+            record.view == session.view || haskey(members, record.view) || continue
             reserve_item()
             push!(rejected, record.identity.id.value)
         end
     end
-    owners = Set(entity.id for entity in entities)
+    records = Iterators.flatten((entities, Iterators.flatten(values(members))))
+    owners = Set(entity.id for entity in records)
+    union!(owners, (block.id for block in blocks))
     for collection in (drawings.links, drawings.locks)
         for record in collection
             record.owner.value in owners || continue
@@ -170,13 +207,18 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
             push!(rejected, record.identity.id.value)
         end
     end
-    labels = count(entity -> entity isa formats.DxfText, entities)
-    lines = count(entity -> entity isa formats.DxfLine, entities)
-    paths = count(entity -> entity isa formats.DxfPolyline, entities)
+    labels = count(entity -> entity isa formats.DxfText, records)
+    lines = count(entity -> entity isa formats.DxfLine, records)
+    paths = count(entity -> entity isa formats.DxfPolyline, records)
+    inserts = count(entity -> entity isa formats.DxfInsert, entities)
     result = Dict{String,Any}("revision" => revision, "view" => session.view.value,
         "line_count" => lines, "polyline_count" => paths,
-        "curve_count" => length(entities) - lines - paths - labels, "text_count" => labels,
+        "curve_count" => length(owners) - length(blocks) - inserts - lines - paths - labels, "text_count" => labels,
         "unsupported" => sort!(rejected))
+    if include_blocks
+        result["block_count"] = length(blocks)
+        result["insert_count"] = inserts
+    end
     if include_layer_states
         result["hidden_layer_count"] = count(state -> !state.visible, values(layer_states))
         result["nonprinting_layer_count"] = count(state -> !state.printable, values(layer_states))
@@ -184,7 +226,7 @@ function _describe_dxf(session::DraftingSession, parameters, revision)
     if isempty(rejected) && !isempty(entities)
         result["dxf"] = try
             formats.write_dxf_entities(entities, session.view.value, session.revision.id.sha256;
-                layer_states, strokes,
+                layer_states, strokes, blocks,
                 max_bytes = session.limits.max_control_frame_bytes - 1024)
         catch err
             err isa ArgumentError || rethrow()
