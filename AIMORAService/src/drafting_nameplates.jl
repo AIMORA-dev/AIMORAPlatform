@@ -32,7 +32,12 @@ const _FIXED_PORT_FAMILIES = let
         ac = model["mode"] == "three-phase AC"
         spec = (ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS)[model["catalog"]]
         options = _placement_models(spec.id,ac)
-        for key in (_authoring_type(spec.model), _authoring_type("equipment." * spec.symbol))
+        # Legacy equipment.<symbol> records represent the three-phase drawing
+        # when both domains use the same symbol. Compact assets have explicit types.
+        keys = ac || !haskey(_AC_SPECIFICATIONS,spec.id) ?
+            (_authoring_type(spec.model), _authoring_type("equipment." * spec.symbol)) :
+            (_authoring_type(spec.model),)
+        for key in keys
             haskey(families,key) && error("Ambiguous default model for $(spec.id)")
             families[key] = options
         end
@@ -169,7 +174,7 @@ function _fixed_port_inputs!(desired, inputs, current, target; placement=false)
             delete!(desired,path)
         else
             numeric = try
-                _authoring_value(strip(value),field["unit"])
+                _authoring_value(strip(value),field["unit"]; orientation=AIMORAProject.OrientationScalar)
             catch err
                 err isa Union{ArgumentError,AIMORAProject.SemanticValidationError,OverflowError} || rethrow()
                 _nameplate_error("Enter a positive number for $(field["label"]) in $(field["unit"]).")

@@ -5,6 +5,72 @@ using AIMORAProject, AIMORAService, Test
 const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORACases",
     "examples", "core", "industrial_feeder", "pump_station.aimora.yaml")
 
+@testset "Compact DC ratings and explicit cable length survive wiring and reopen" begin
+    mktempdir() do root
+        path = joinpath(root,"compact.aimora.yaml")
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"test.sock"),
+            session_token=repeat("b",64),allowed_roots=[root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:req)),method,args).result
+        stage = send("project.create",Dict("path"=>path,"name"=>"Compact","mode"=>"circuit"))
+        pid = stage["project_id"]
+        function edit(op, ids, points; attrs=Dict())
+            result = send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+                "transaction_id"=>string(gensym(:op)),"operation"=>op,"semantic_ids"=>ids,
+                "points"=>points,"attributes"=>attrs))
+            @test result["status"] == "accepted"
+            stage = result
+        end
+        library = stage["equipment_library"]
+        owners = String[]
+        cases = (("switching.circuit_breaker","breaker.dc.rated_open","current","10"),
+            ("network.cable","cable.dc.rated","length","35"),
+            ("load.static","load.dc.rated_static","active_input","240"))
+        for (i,(symbol,model,key,value)) in enumerate(cases)
+            family = "aimora://catalog/system/$symbol@1.0.0"
+            options = library[family]["models"]
+            @test last(options)["id"] == model
+            inputs = Dict("nameplate.voltage"=>"48","nameplate.$key"=>value)
+            attrs = Dict{String,Any}("catalog_id"=>family,"model_id"=>model,
+                "model_version"=>"1.0.0","model_inputs"=>inputs)
+            before = send("project.describe",Dict("project_id"=>pid))
+            inputs["nameplate.frequency"] = "50"
+            @test_throws ServiceError edit("equipment.place",[family],[[100*i,100]];attrs)
+            @test send("project.describe",Dict("project_id"=>pid)) == before
+            delete!(inputs,"nameplate.frequency")
+            edit("equipment.place",[family],[[100*i,100]];attrs)
+            push!(owners,only(row["owner_id"] for row in stage["equipment"] if !(row["owner_id"] in owners)))
+        end
+        breaker,cable,load = owners
+        pairs = ([breaker*".outgoing",cable*".from"],[cable*".to",load*".supply"])
+        pin(id) = only(p for s in stage["drawing_scene"]["symbol_instances"]
+            for p in s["electrical_ports"] if p["id"] == id)
+        for pair in pairs
+            edit("conductor.connect",pair,[pin(id)["point"] for id in pair])
+        end
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        @test all(!pin(id)["open"] for pair in pairs for id in pair)
+        @test pin(breaker*".incoming")["open"]
+        send("project.close",Dict("project_id"=>stage["project_id"]))
+        project = open_project(path).value.project
+        nodes = Dict(c.port.value=>c.node.value for c in project.graphs.physical_connections)
+        @test length(nodes) == 4
+        @test all(nodes[a] == nodes[b] for (a,b) in pairs)
+        @test nodes[cable*".from"] != nodes[cable*".to"]
+        for (owner,(_,model,key,value),unit,roles) in zip(owners,cases,("A","m","W"),
+                (("incoming","outgoing"),("from","to"),("supply",)))
+            props = Dict(string(item.path)=>item.value for item in canonical_asset(project,ProjectId(owner)).common)
+            @test props["model.id"] == model
+            @test all(props["terminal.$role.phases"] == "DC" for role in roles)
+            @test props["nameplate.voltage"].quantity.value == parse_exact_decimal("48")
+            q = props[key == "length" ? "electrical.length" : "nameplate.$key"].quantity
+            @test q.unit == UnitId(unit)
+            @test q.value == parse_exact_decimal(value)
+        end
+    end
+end
+
 @testset "AC equipment family selection and rotated terminal placement on both models" begin
     mktempdir() do root
         path = cp(example, joinpath(root, "station.aimora.yaml"))

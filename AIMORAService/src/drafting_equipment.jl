@@ -19,8 +19,8 @@ _authoring_schema(name) = _DraftingProject.SemanticSchemaIdentity(
 _authoring_digest(spec) = _DraftingProject.ContentDigest(bytes2hex(SHA.sha256(
     AIMORACatalogs.authoring_signature(spec))))
 
-function _authoring_value(text, unit)
-    orientation = unit == "V" ? _DraftingProject.OrientationInstantaneous : _DraftingProject.OrientationScalar
+function _authoring_value(text, unit;
+    orientation = unit == "V" ? _DraftingProject.OrientationInstantaneous : _DraftingProject.OrientationScalar)
     return _DraftingProject.PhysicalValue(_DraftingProject.ScalarQuantity(
         _DraftingProject.parse_exact_decimal(text), _DraftingProject.UnitId(unit), orientation),
         _AUTHORING_PROVENANCE)
