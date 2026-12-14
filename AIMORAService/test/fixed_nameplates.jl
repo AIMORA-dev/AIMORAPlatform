@@ -27,6 +27,9 @@
                         ["nameplate.voltage"=>"12","nameplate.current"=>"630"],Pair{String,String}[]),
                     ("W21","cable.length","cable.rated",
                         ["nameplate.phase_earth"=>"0.6","nameplate.phase_phase"=>"1"],["rating.electrical.length"=>"85"]),
+                    ("L12","load.static","load.rated_static",
+                        ["nameplate.voltage"=>"11","nameplate.frequency"=>"50",
+                            "nameplate.active_input"=>"125000"],Pair{String,String}[]),
                     ("M01","induction_motor.shaft","induction_motor.cage",
                         ["nameplate.voltage"=>"0.4","nameplate.frequency"=>"50"],["rating.nameplate.output"=>"30000"])]
             end
@@ -93,6 +96,7 @@
                 @test final.graphs.physical_connections == baseline.graphs.physical_connections
                 @test final.drawings.routes == baseline.drawings.routes
                 @test final.drawings.projections == baseline.drawings.projections
+                @test final.drawings.labels == baseline.drawings.labels
             end
         end
     end
@@ -103,6 +107,7 @@ end
         data = copy(JSON3.read(read(example,String)))
         assets = data[:semantic_views][:assets]
         for (tag,key,replacement) in (("Q01","terminal.incoming.phases",nothing),
+                ("L12","terminal.supply.catalog_role","supply"),
                 ("W21","model.definition_sha256",repeat("0",64)),("M01","model.version","2.0.0"))
             asset = only(a for a in assets if a[:identity][:id] == "asset." * lowercase(tag))
             common = asset[:common]
@@ -124,6 +129,7 @@ end
             project = Dict("project_id"=>opened["project_id"])
             before = send("project.describe",project)
             for (tag,field,value) in (("Q01","model.id","breaker.open"),
+                    ("L12","model.id","load.static"),
                     ("W21","rating.electrical.length","86"),("M01","rating.nameplate.output","32000"))
                 identity = merge(project,Dict("asset_id"=>"asset." * lowercase(tag)))
                 doc = send("inspector.describe",merge(identity,Dict("view_id"=>"model.overview",

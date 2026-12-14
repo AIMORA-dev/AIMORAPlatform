@@ -31,6 +31,11 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
             @test all(library[catalog(id)]["available"] for id in ("power.busbar","switching.circuit_breaker",
                 "network.cable","transformer.two_winding","machine.induction_motor","load.static"))
             @test !library[catalog("network.overhead_line")]["available"]
+            loads = library[catalog("load.static")]["models"]
+            @test [m["id"] for m in loads] == ["load.static","load.rated_static"]
+            @test all(m["terminals"] == ["supply"] for m in loads)
+            @test Set(f["field"] for f in last(loads)["required"]) ==
+                Set(["voltage","frequency","active_input"])
             models = library[family]["models"]
             @test length(models) == 3
             @test first(models)["id"] == "transformer.two_winding"
@@ -83,7 +88,30 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
         @test edit("edit.undo")["drawing_scene"] == panel["drawing_scene"]
         stage, breaker = place_asset(panel, "switching.circuit_breaker", [420,500], 180)
         stage, cable = place_asset(stage, "network.cable", [280,500], 180)
-        stage, load = place_asset(stage, "load.static", [130,500], 270)
+        default_stage, default_load = place_asset(stage, "load.static", [130,500], 270)
+        default_symbol = only(s for s in default_stage["drawing_scene"]["symbol_instances"]
+            if s["owner_id"] == default_load)
+        @test only(default_symbol["electrical_ports"])["id"] == default_load * ".supply"
+        @test edit("edit.undo")["drawing_scene"] == stage["drawing_scene"]
+        load_family = catalog("load.static")
+        input = Dict("nameplate.voltage"=>"0.4", "nameplate.frequency"=>"50")
+        attrs = Dict{String,Any}("catalog_id"=>load_family,"model_id"=>"load.rated_static",
+            "model_version"=>"1.0.0","rotation"=>270,"model_inputs"=>input)
+        place_load() = edit("equipment.place",[load_family],[[130,500]];attrs)
+        before = send("project.describe",Dict("project_id"=>pid))
+        @test_throws ServiceError place_load()
+        input["nameplate.active_input"] = "-1000"
+        @test_throws ServiceError place_load()
+        @test send("project.describe",Dict("project_id"=>pid)) == before
+        input["nameplate.active_input"] = "1000"
+        previous = Set(row["owner_id"] for row in stage["equipment"])
+        stage = place_load()
+        load = only(row["owner_id"] for row in stage["equipment"] if !(row["owner_id"] in previous))
+        placed_load = only(s for s in stage["drawing_scene"]["symbol_instances"] if s["owner_id"] == load)
+        doc = send("inspector.describe",Dict("project_id"=>pid,"view_id"=>"model.panel",
+            "asset_id"=>load,"projection_id"=>placed_load["projection_id"]))
+        @test doc["values"]["model.id"]["value"] == "load.rated_static"
+        @test all(doc["values"][key]["value"] == value for (key,value) in input)
         function terminal(response, owner, role)
             item = only(s for s in response["drawing_scene"]["symbol_instances"] if s["owner_id"] == owner)
             return only(t for t in item["electrical_ports"] if t["id"] == owner * "." * role)
@@ -148,6 +176,14 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
         end
         @test connections["asset.w21.from"] == "node.feed"
         @test connections["asset.w21.to"] == "node.panel"
+        props = Dict(string(item.path)=>item.value for item in canonical_asset(project,ProjectId(load)).common)
+        @test props["model.id"] == "load.rated_static"
+        @test props["terminal.supply.catalog_role"] == "terminal"
+        @test props["terminal.supply.phases"] == "ABC"
+        for (key,unit) in (("nameplate.active_input","W"),("nameplate.frequency","Hz"),("nameplate.voltage","kV"))
+            @test props[key].quantity.unit == UnitId(unit)
+            @test props[key].quantity.value == parse_exact_decimal(input[key])
+        end
         for (owner, metres) in (("asset.w21",85), (cable,100))
             quantity = only(item for item in canonical_asset(project, ProjectId(owner)).common if string(item.path) == "electrical.length").value.quantity
             @test quantity.unit == UnitId("m")
