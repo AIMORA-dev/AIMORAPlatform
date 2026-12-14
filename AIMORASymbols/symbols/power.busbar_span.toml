@@ -1,0 +1,57 @@
+format_version="1.0"
+id="power.busbar_span"
+name="Five-tap busbar"
+asset_class="power"
+units="grid"
+bounds=["-110","-5","110","5"]
+rotations=[0,90,180,270]
+accessibility="Horizontal busbar with five named taps on one node"
+provenance="AIMORA original"
+license="PolyForm-Noncommercial-1.0.0"
+default_state="normal"
+ports=[
+  {id="tap1",role="electrical",position=["-100","0"],direction=270},
+  {id="tap2",role="electrical",position=["-50","0"],direction=270},
+  {id="tap3",role="electrical",position=["0","0"],direction=270},
+  {id="tap4",role="electrical",position=["50","0"],direction=270},
+  {id="tap5",role="electrical",position=["100","0"],direction=270},
+]
+anchors=[{id="placement",role="placement",position=["0","0"]},{id="label",role="label",position=["-110","5"]}]
+[styles.bar]
+stroke="#1b2630"
+stroke_width="3"
+fill="none"
+text_role="symbol"
+[styles.tap]
+stroke="#1b2630"
+stroke_width="1"
+fill="#1b2630"
+text_role="symbol"
+[states.normal.detail]
+primitives=[
+  {type="line",from=["-110","0"],to=["-100","0"],style="bar"},
+  {type="line",from=["-100","0"],to=["-50","0"],style="bar"},
+  {type="line",from=["-50","0"],to=["0","0"],style="bar"},
+  {type="line",from=["0","0"],to=["50","0"],style="bar"},
+  {type="line",from=["50","0"],to=["100","0"],style="bar"},
+  {type="line",from=["100","0"],to=["110","0"],style="bar"},
+  {type="circle",center=["-100","0"],radius="3",style="tap"},
+  {type="circle",center=["-50","0"],radius="3",style="tap"},
+  {type="circle",center=["0","0"],radius="3",style="tap"},
+  {type="circle",center=["50","0"],radius="3",style="tap"},
+  {type="circle",center=["100","0"],radius="3",style="tap"},
+]
+[states.normal.compact]
+primitives=[
+  {type="line",from=["-110","0"],to=["-100","0"],style="bar"},
+  {type="line",from=["-100","0"],to=["-50","0"],style="bar"},
+  {type="line",from=["-50","0"],to=["0","0"],style="bar"},
+  {type="line",from=["0","0"],to=["50","0"],style="bar"},
+  {type="line",from=["50","0"],to=["100","0"],style="bar"},
+  {type="line",from=["100","0"],to=["110","0"],style="bar"},
+  {type="circle",center=["-100","0"],radius="3",style="tap"},
+  {type="circle",center=["-50","0"],radius="3",style="tap"},
+  {type="circle",center=["0","0"],radius="3",style="tap"},
+  {type="circle",center=["50","0"],radius="3",style="tap"},
+  {type="circle",center=["100","0"],radius="3",style="tap"},
+]

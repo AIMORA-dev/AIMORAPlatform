@@ -663,7 +663,7 @@ function _model_previews(models; projection = nothing)
             if haskey(f, "choices"))
         specs = get(model, "mode", "three-phase AC") == "compact" ?
             _AUTHORING_SPECIFICATIONS : _AC_SPECIFICATIONS
-        item["snap_role"] = first(specs[model["catalog"]].terminals)
+        item["snap_role"] = get(model,"common_node",false) ? first(model["terminals"]) : first(specs[model["catalog"]].terminals)
         if !isnothing(projection)
             symbol = _DRAFTING_SYMBOL_LIBRARY.symbols[model["symbol"]]
             variant = AIMORASymbols.select_variant(symbol; state = symbol.default_state, level_of_detail = "detail")

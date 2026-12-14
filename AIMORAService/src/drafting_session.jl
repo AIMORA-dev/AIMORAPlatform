@@ -115,6 +115,11 @@ function _drafting_projection_symbol_id(asset, node)
     if isnothing(authored) || asset.asset_type != _authoring_type(authored.model)
         authored = get(_AUTHORING_SPECIFICATIONS, target.id.uri, nothing)
     end
+    form = get(_BUSBAR_FORMS,asset.asset_type,nothing)
+    if !isnothing(form)
+        target.id.uri == form.spec.id || return nothing
+        authored = form.spec
+    end
     if !isnothing(authored) && binding.version == v"1.0.0" &&
         binding.content_hash == _authoring_digest(authored) && asset.asset_type == _authoring_type(authored.model)
         return authored.symbol == _TWO_WINDING ? _transformer_model(asset)["symbol"] : authored.symbol
@@ -133,6 +138,13 @@ function _drafting_projection_terminal_offsets(project, projection)
     owner = only(record.semantic_owner for record in project.graphs.view_projections
         if record.identity.id == projection.semantic_projection)
     asset = findfirst(record -> record.identity.id == owner, project.asset_library.assets)
+    if !isnothing(asset)
+        item = project.asset_library.assets[asset]
+        form = get(_BUSBAR_FORMS,item.asset_type,nothing)
+        if !isnothing(form) && get(form.model,"common_node",false)
+            _fixed_port_model(project,item,[form.model])
+        end
+    end
     node = findfirst(record -> record.identity.id == owner, project.graphs.nodes)
     symbol_id = _drafting_projection_symbol_id(
         isnothing(asset) ? nothing : project.asset_library.assets[asset],
@@ -837,7 +849,8 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
                 caption = isempty(plate) ? designator : designator * " · " * plate
             end
             display = _equipment_display_name(project, asset)
-            if !isnothing(display) && !any(spec -> spec.label == display && asset.asset_type == _authoring_type(spec.model),
+            form = get(_BUSBAR_FORMS,asset.asset_type,nothing)
+            if !isnothing(display) && (isnothing(form) || display != form.spec.label) && !any(spec -> spec.label == display && asset.asset_type == _authoring_type(spec.model),
                     (AIMORACatalogs.EQUIPMENT_AUTHORING..., AIMORACatalogs.THREE_PHASE_AUTHORING...))
                 caption *= " · " * display
             end
@@ -847,7 +860,10 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
                 "network.cable", "switching.circuit_breaker", "power.busbar")
             scale = parse(Float64,string(projection.scale))
             offset = below ? (-18, 19 * scale) : (14 * scale, 4)
-            if symbol.id == "switching.circuit_breaker"
+            if symbol.id == "power.busbar_span"
+                offset = horizontal ? (110 * scale + 10, 4) : (14, -110 * scale)
+                caption *= " · visual only"
+            elseif symbol.id == "switching.circuit_breaker"
                 caption *= " · OPEN · visual only"
             elseif symbol.id in ("load.static", "power.busbar", "machine.induction_motor", "transformer.two_winding", "transformer.three_winding")
                 caption *= " · visual only"
@@ -1378,7 +1394,9 @@ function _drafting_direct_conductor_plan(session::DraftingSession, action, selec
         points[index == 1 ? firstindex(points) : lastindex(points)] = last(only(candidates))
     end
     view = AIMORAProject.drawing_record(project.drawings, session.view)
-    return AIMORAProject._plan_direct_conductor(project, action, view, session.layer, selection, points)
+    contacts = _bus_conductor_contacts(project,selection)
+    return AIMORAProject._plan_direct_conductor(project, action, view, session.layer, selection, points;
+        common_contacts = contacts)
 end
 
 function _drafting_plan(session::DraftingSession, request)
@@ -2264,6 +2282,13 @@ function _drafting_plan(session::DraftingSession, request)
             end
             find_asset = findfirst(item -> item.identity.id == owner, project.asset_library.assets)
             if !isnothing(find_asset) && project.asset_library.assets[find_asset].asset_type in _PLACEMENT_TYPES
+                asset = project.asset_library.assets[find_asset]
+                form = get(_BUSBAR_FORMS,asset.asset_type,nothing)
+                if !isnothing(form) && get(form.model,"common_node",false)
+                    ports = Set(p.identity.id for p in project.graphs.ports if p.owner == owner)
+                    any(c -> c.port in ports,project.graphs.physical_connections) &&
+                        _nameplate_error("Undo the tap connections before erasing the busbar. Its node still joins the attached ways.")
+                end
                 return AIMORAProject.plan_physical_asset_deletion(project, action, owner)
             end
         end

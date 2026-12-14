@@ -59,6 +59,11 @@ id = "power.busbar"
 path = "symbols/power.busbar.toml"
 source_sha256 = "b27a60d94e3b336e257ae8c2b029f547c9a7fe00dd51c0a0f113d70d7f86a4f0"
 [[symbols]]
+content_sha256 = "5356bd6c6401b1a07d4496dc9060fde9a4e6f95d0f0e24584e689e48d1b6ce1c"
+id = "power.busbar_span"
+path = "symbols/power.busbar_span.toml"
+source_sha256 = "4d1063919fd8efa4d7c3e282192f178dff58c92b4006fc54c7c6506d908dcead"
+[[symbols]]
 content_sha256 = "c0b95f4ec79eb15827eec350baef6dc3ee241464f1f7b056da0674f3b49154b0"
 id = "power.ground"
 path = "symbols/power.ground.toml"

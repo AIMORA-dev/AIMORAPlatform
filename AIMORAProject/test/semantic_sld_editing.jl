@@ -52,6 +52,35 @@ using Dates
         placed.graphs.view_projections,
     )
 
+    @testset "Explicit contacts share a node without merging a crossing" begin
+        additional = [SemanticPort(ObjectIdentity(ProjectId("port.tie.p$i")), owner,
+            electrical_ac_domain(), PortBidirectional, drawing.carriers, drawing.provenance;
+            nominal_level = drawing.nominal) for (i,owner) in enumerate(
+                (placed_asset.identity.id, drawing.port.owner, drawing.port.owner))]
+        ready = replay_commands(placed, [ProjectCommand(ProjectId("command.terminal.p$i"),
+            AddGraphElementPatch(port)) for (i,port) in enumerate(additional)])
+        taps = [placed_port.identity.id,additional[1].identity.id]
+        function connect_tap(project,i,contacts)
+            AIMORAProject._plan_direct_conductor(project,ProjectId("action.tap.p$i"),drawing.model_view,
+                drawing.layer.identity.id,[taps[i],additional[i+1].identity.id],
+                [drawing.coordinate("5","5"),drawing.coordinate("15","25")];
+                common_contacts=contacts)
+        end
+        @test semantic_error_code(() -> connect_tap(ready,1,[taps[1],taps[1]])) ==
+            :invalid_bus_contacts
+        @test semantic_error_code(() -> connect_tap(ready,1,[taps[1],drawing.port.identity.id])) ==
+            :invalid_bus_contacts
+        branch = replay_commands(ready,collect(connect_tap(ready,1,taps).commands))
+        paired = replay_commands(branch,collect(connect_tap(branch,2,reverse(taps)).commands))
+        attached = [c for c in paired.graphs.physical_connections if c.port in taps]
+        @test length(attached) == 2
+        @test length(paired.graphs.nodes) == length(ready.graphs.nodes) + 1
+        @test first(attached).node == last(attached).node
+        @test all(n -> n.identity.id != first(attached).node,ready.graphs.nodes)
+        @test paired.drawings.projections == ready.drawings.projections
+        @test semantic_error_code(() -> connect_tap(paired,2,taps)) == :connected_direct_conductor_port
+    end
+
     base = initial_revision(
         drawing.project,
         ContentDigest(repeat("1", 64)),

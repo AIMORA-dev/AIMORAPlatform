@@ -10,9 +10,24 @@ function _placement_models(entry, ac)
     return sort!(options; by = m -> (!get(m,"default",m["id"] == _TWO_WINDING), m["id"]))
 end
 
+const _BUSBAR_FORMS = let
+    forms = Dict{AIMORAProject.SemanticTypeId,NamedTuple}()
+    for model in values(_EQUIPMENT_MODELS)
+        model["family"] == "busbar" || continue
+        specs = model["mode"] == "compact" ? _AUTHORING_SPECIFICATIONS : _AC_SPECIFICATIONS
+        spec = AIMORACatalogs.busbar_specification(specs[model["catalog"]],model)
+        key = _authoring_type(spec.model)
+        haskey(forms,key) && error("Conflicting busbar terminal layouts")
+        forms[key] = (; spec,model)
+    end
+    forms
+end
+union!(_PLACEMENT_TYPES,keys(_BUSBAR_FORMS))
+
 const _FIXED_PORT_FAMILIES = let
     families = Dict{AIMORAProject.SemanticTypeId,Vector{Dict{String,Any}}}()
     for model in values(_EQUIPMENT_MODELS)
+        model["family"] == "busbar" && continue
         get(model,"default",false) || continue
         ac = model["mode"] == "three-phase AC"
         spec = (ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS)[model["catalog"]]
@@ -21,6 +36,9 @@ const _FIXED_PORT_FAMILIES = let
             haskey(families,key) && error("Ambiguous default model for $(spec.id)")
             families[key] = options
         end
+    end
+    for (key,form) in _BUSBAR_FORMS
+        families[key] = [form.model]
     end
     families
 end
@@ -96,6 +114,8 @@ function _fixed_port_model(project, asset, options)
     metadata = filter(key -> startswith(key,"model.") || startswith(key,"terminal."), collect(keys(values)))
     bound = !isempty(metadata)
     model = first(options)
+    !bound && get(model,"common_node",false) &&
+        _nameplate_error("Restore the versioned busbar and tap associations before wiring.")
     if bound
         selected = findfirst(m -> m["id"] == get(values,"model.id",nothing),options)
         isnothing(selected) && _nameplate_error("Restore the saved model ID from a verified binding.")
@@ -111,7 +131,31 @@ function _fixed_port_model(project, asset, options)
     end
     _check_equipment_ports(project,asset,model)
     _validate_fixed_values(model,values)
+    if get(model,"common_node",false)
+        contacts = _bus_contacts(asset,model)
+        connections = [c for c in project.graphs.physical_connections if c.port in contacts]
+        allunique(c.port for c in connections) && length(Set(c.node for c in connections)) <= 1 ||
+            _nameplate_error("Resolve duplicate tap connections or conflicting busbar nodes.")
+    end
     return model, bound
+end
+
+_bus_contacts(asset,model) = [AIMORAProject.ProjectId(asset.identity.id.value * "." * role)
+    for role in model["terminals"]]
+
+function _bus_conductor_contacts(project,selection)
+    contacts = AIMORAProject.ProjectId[]
+    owners = Set(p.owner for p in project.graphs.ports if p.identity.id in selection)
+    bars = [asset for asset in project.asset_library.assets
+        if asset.identity.id in owners && haskey(_BUSBAR_FORMS,asset.asset_type)]
+    for asset in bars
+        form = _BUSBAR_FORMS[asset.asset_type]
+        model, _ = _fixed_port_model(project,asset,[form.model])
+        get(model,"common_node",false) || continue
+        length(bars) == 1 || _nameplate_error("Choose one busbar tap and a separate equipment terminal.")
+        contacts = _bus_contacts(asset,model)
+    end
+    return contacts
 end
 
 function _fixed_port_inputs!(desired, inputs, current, target; placement=false)
@@ -193,8 +237,15 @@ function _fixed_port_fields!(fields,choices,editable,project,asset,options,writa
     writable && push!(editable,"model.id")
     for pin in model["ports"]
         role = pin["role"]
+        status = ""
+        if get(model,"common_node",false)
+            terminal = AIMORAProject.ProjectId(asset.identity.id.value * "." * role)
+            connection = findfirst(c -> c.port == terminal,project.graphs.physical_connections)
+            status = isnothing(connection) ? " · open" :
+                " · shared node " * project.graphs.physical_connections[connection].node.value
+        end
         push!(fields["connections_terminals"],("terminal." * role,uppercasefirst(role),
-            join(pin["phases"]) * " · " * pin["catalog_role"] * " · sequence $(pin["sequence"])"))
+            join(pin["phases"]) * " · " * pin["catalog_role"] * " · sequence $(pin["sequence"])" * status))
     end
     ratings = get!(fields,"ratings",Tuple{String,String,String}[])
     values = Dict(string(item.path) => item.value for item in asset.common)

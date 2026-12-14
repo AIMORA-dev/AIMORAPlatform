@@ -194,3 +194,4 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
     end
 end
 end
+include("busbar_span.jl")

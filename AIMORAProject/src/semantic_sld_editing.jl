@@ -385,15 +385,35 @@ end
 
 """Plan an ordinary direct conductor from two explicit compatible physical ports."""
 function _plan_direct_conductor(project::CanonicalProject, action::ProjectId, view::DrawingView,
-    layer::ProjectId, port_ids::AbstractVector{ProjectId}, points::AbstractVector{DrawingCoordinate})
+    layer::ProjectId, port_ids::AbstractVector{ProjectId}, points::AbstractVector{DrawingCoordinate};
+    common_contacts::AbstractVector{ProjectId} = ProjectId[])
     length(port_ids) == 2 && length(unique(port_ids)) == 2 ||
         _semantic_fail(:invalid_direct_conductor_ports, "Choose two distinct registered terminals.")
     length(points) >= 2 && all(left != right for (left, right) in zip(points, Iterators.drop(points, 1))) ||
         _semantic_fail(:invalid_direct_conductor_geometry, "Choose distinct consecutive conductor points.")
     junctions = Dict(node.identity.id => node for node in project.graphs.nodes)
+    # A resolved busbar exposes several independently routed contacts of one
+    # electrical node. Only an explicit selected contact can extend that node.
+    shared = nothing
+    if !isempty(common_contacts)
+        selected = intersect(port_ids,common_contacts)
+        length(selected) == 1 && length(common_contacts) > 1 && allunique(common_contacts) ||
+            _semantic_fail(:invalid_bus_contacts, "Choose one named busbar tap and a separate terminal.")
+        contact = _find_port(project.graphs,only(selected))
+        owned = [p for p in project.graphs.ports if p.owner == contact.owner && p.domain.family == PhysicalGraph]
+        Set(p.identity.id for p in owned) == Set(common_contacts) &&
+            all(p -> p.domain == contact.domain && p.carriers == contact.carriers, owned) ||
+            _semantic_fail(:invalid_bus_contacts,"Resolve the busbar terminal associations first.")
+        existing = Set(c.node for c in project.graphs.physical_connections if c.port in common_contacts)
+        length(existing) <= 1 || _semantic_fail(:ambiguous_bus_node,
+            "The taps of this busbar have different nodes. Resolve the connections before wiring.")
+        isempty(existing) || (shared = junctions[only(existing)])
+    end
     if count(id -> haskey(junctions, id), port_ids) == 1
         node_first = haskey(junctions, first(port_ids))
         junction = junctions[port_ids[node_first ? 1 : 2]]
+        isnothing(shared) || shared.identity == junction.identity ||
+            _semantic_fail(:different_bus_node,"This junction belongs to another node. Choose an open terminal.")
         port = _find_port(project.graphs, port_ids[node_first ? 2 : 1])
         port.domain == junction.domain && port.carriers == junction.carriers ||
             _semantic_fail(:incompatible_direct_conductor_ports, "Choose a terminal compatible with the junction.")
@@ -419,9 +439,9 @@ function _plan_direct_conductor(project::CanonicalProject, action::ProjectId, vi
         "This drawing view has no registered semantic view for electrical topology.")
     domain, carriers = from.domain, collect(from.carriers)
     provenance = view.provenance
-    node_id = ProjectId(action.value * ".node")
+    node_id = isnothing(shared) ? ProjectId(action.value * ".node") : shared.identity.id
     nominal_level = isnothing(from.nominal_level) ? to.nominal_level : from.nominal_level
-    node = GraphNode(ObjectIdentity(node_id), domain, carriers, provenance; nominal_level)
+    node = isnothing(shared) ? GraphNode(ObjectIdentity(node_id), domain, carriers, provenance; nominal_level) : shared
     if length(points) == 2
         from_x, to_x = exact_rational(first(points).x), exact_rational(last(points).x)
         from_y, to_y = exact_rational(first(points).y), exact_rational(last(points).y)
@@ -445,7 +465,7 @@ function _plan_direct_conductor(project::CanonicalProject, action::ProjectId, vi
         view.identity.id, layer, route_points[index], provenance;
         semantic_connection = connection.identity.id) for (index, connection) in enumerate(connections)]
     return plan_typed_conductor(project, action, node, connections, routes;
-        junction_projection = (semantic_projection, drawing_projection))
+        junction_projection = isempty(common_contacts) ? (semantic_projection, drawing_projection) : nothing)
 end
 
 function _plan_direct_conductor_replay(project::CanonicalProject, action::ProjectId, commands)

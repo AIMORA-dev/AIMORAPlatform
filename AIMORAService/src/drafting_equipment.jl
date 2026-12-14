@@ -129,6 +129,9 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     elseif any(key -> haskey(attrs, key), ("model_id", "model_version", "model_inputs"))
         throw(ServiceError("INVALID_REQUEST", "This family does not expose a Model selector."))
     end
+    if !isnothing(model) && model["family"] == "busbar"
+        spec = AIMORACatalogs.busbar_specification(spec,model)
+    end
     symbol_id = isnothing(model) ? spec.symbol : model["symbol"]
     roles = isnothing(model) ? spec.terminals : model["terminals"]
     schema = _authoring_schema(spec.model)
