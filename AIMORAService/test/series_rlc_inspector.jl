@@ -123,9 +123,9 @@ end
         ground = pin("G1","connection")
         edit("conductor.connect",[tap["id"],ground["id"]],[tap["point"],ground["point"]])
         @test current["can_run_transient"]
-        row = only(r for r in current["equipment"] if r["name"] == "R1")
-        identity = Dict("project_id"=>pid,"asset_id"=>row["owner_id"])
-        function change(pairs...)
+        function change(tag,pairs...)
+            row = only(r for r in current["equipment"] if r["name"] == tag)
+            identity = Dict("project_id"=>pid,"asset_id"=>row["owner_id"])
             doc = send("inspector.describe",merge(identity,Dict("view_id"=>view,
                 "projection_id"=>row["projection_id"])))
             return send("inspector.commit",merge(identity,Dict("base_revision"=>doc["revision"],
@@ -139,22 +139,52 @@ end
             return trace
         end
         baseline = run_case("linear",current["revision"])
-        rated = change("model.id"=>"resistor.rated_linear","nameplate.dissipation"=>"2")
+        rated = change("R1","model.id"=>"resistor.rated_linear","nameplate.dissipation"=>"2")
         @test_throws ServiceError run_case("stale",current["revision"])
         same = run_case("rated",rated["drawing_revision"])
         @test all(same[k] == baseline[k] for k in ("time_s","current","voltage"))
-        doubled = change("rating.electrical.resistance"=>"3.1622")
+        doubled = change("R1","rating.electrical.resistance"=>"3.1622")
         trial = run_case("doubled",doubled["drawing_revision"])
         for key in ("current","voltage")
             @test 0 < maximum(abs,trial[key]["values"]) < maximum(abs,baseline[key]["values"])
         end
-        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>doubled["drawing_revision"]))["saved"]
+        for (tag,model,rating,value) in (("L1","inductor.rated_linear","current","2"),
+                ("C1","capacitor.rated_linear","voltage","50"))
+            applied = change(tag,"model.id"=>model,"nameplate.$rating"=>value)
+            checked = run_case(tag * "-rated",applied["drawing_revision"])
+            @test all(checked[k] == trial[k] for k in ("time_s","current","voltage"))
+        end
+        inductive = change("L1","rating.electrical.inductance"=>"0.01")
+        larger_l = run_case("larger-L",inductive["drawing_revision"])
+        @test larger_l["time_s"] == trial["time_s"]
+        @test maximum(abs,larger_l["current"]["values"]) < maximum(abs,trial["current"]["values"])
+        capacitive = change("C1","rating.electrical.capacitance"=>"0.00001")
+        larger_c = run_case("larger-C",capacitive["drawing_revision"])
+        @test larger_c["time_s"] == larger_l["time_s"]
+        @test maximum(abs,larger_c["current"]["values"]) > maximum(abs,larger_l["current"]["values"])
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>capacitive["drawing_revision"]))["saved"]
         send("project.close",Dict("project_id"=>pid))
         opened = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
         pid = opened["project_id"]
         saved = run_case("reopened",opened["revision"])
-        @test all(saved[k] == trial[k] for k in ("time_s","current","voltage"))
+        @test all(saved[k] == larger_c[k] for k in ("time_s","current","voltage"))
         send("project.close",Dict("project_id"=>pid))
+        for (tag,key) in (("L1","terminal.in.phases"),("C1","model.definition_sha256"))
+            data = copy(JSON3.read(read(path,String)))
+            id = only(row["owner_id"] for row in opened["equipment"] if row["name"] == tag)
+            asset = only(a for a in data[:semantic_views][:assets] if a[:identity][:id] == id)
+            common = asset[:common]
+            deleteat!(common,only(findall(item -> item[:path] == key,common)))
+            damaged = joinpath(root,tag * ".aimora.yaml")
+            write(damaged,JSON3.write(data))
+            bytes = read(damaged)
+            broken = send("project.open",Dict("path"=>damaged,"mode"=>"drafting"))
+            pid = broken["project_id"]
+            @test !broken["can_run_transient"]
+            @test_throws ServiceError run_case("damaged",broken["revision"])
+            send("project.close",Dict("project_id"=>pid))
+            @test read(damaged) == bytes
+        end
     end
 end
 end

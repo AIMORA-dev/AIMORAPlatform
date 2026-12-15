@@ -47,7 +47,15 @@ const _FIXED_PORT_FAMILIES = let
     end
     families
 end
-_fixed_port_models(asset) = get(_FIXED_PORT_FAMILIES,asset.asset_type,())
+function _fixed_port_models(asset)
+    # The original combined R–L example uses a fixed caption and a different
+    # capacitor record schema. Preserve its unbound Inspector path.
+    if asset.asset_type == _authoring_type("asset.shunt_capacitor") && isnothing(asset.catalog) &&
+        !any(p -> startswith(string(p.path),"model.") || startswith(string(p.path),"terminal."),asset.common)
+        return ()
+    end
+    return get(_FIXED_PORT_FAMILIES,asset.asset_type,())
+end
 
 # Keep existing Inspector rating paths, including those in saved automation.
 function _model_editor_path(field)

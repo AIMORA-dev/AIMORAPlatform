@@ -44,13 +44,15 @@ function _drafting_study_readiness(project)
     try
         settings = AIMORAProject._series_rlc_settings(project)
         input = AIMORAProject.series_rlc_study_input(project)
-        if !input.combined
-            resistor = AIMORAProject._series_rlc_asset(project,"asset.resistor")
-            options = _fixed_port_models(resistor)
+        types = input.combined ? ("asset.shunt_capacitor",) :
+            ("asset.resistor","asset.inductor","asset.shunt_capacitor")
+        for type in types
+            asset = AIMORAProject._series_rlc_asset(project,type)
+            options = _fixed_port_models(asset)
             if !isempty(options)
-                _fixed_port_model(project,resistor,options)
-            elseif any(p -> startswith(string(p.path),"model."),resistor.common)
-                _nameplate_error("Resolve the resistor catalogue binding before running this circuit.")
+                _fixed_port_model(project,asset,options)
+            elseif any(p -> startswith(string(p.path),"model."),asset.common)
+                _nameplate_error("Resolve the $type catalogue binding before running this circuit.")
             end
         end
         _validate_drafting_series_rlc(input)

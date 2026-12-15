@@ -11,7 +11,8 @@
             if circuit
                 created = send("project.create",Dict("path"=>path,"name"=>"R test","mode"=>"circuit"))
                 opened = created
-                for (i,symbol) in enumerate(("passive.resistor","switching.circuit_breaker","network.cable","load.static"))
+                for (i,symbol) in enumerate(("passive.resistor","switching.circuit_breaker","network.cable","load.static",
+                        "passive.inductor","passive.shunt_capacitor"))
                     family = "aimora://catalog/system/$symbol@1.0.0"
                     placement = send("semantic.commit",Dict("project_id"=>created["project_id"],
                         "base_revision"=>opened["revision"],"transaction_id"=>"place-device-$i",
@@ -22,6 +23,10 @@
                 end
                 cases = [("R1","resistor.linear","resistor.rated_linear",
                     ["nameplate.dissipation"=>"2"],["rating.electrical.resistance"=>"1.5811"]),
+                    ("L2","inductor.linear","inductor.rated_linear",
+                        ["nameplate.current"=>"2"],["rating.electrical.inductance"=>"0.005"]),
+                    ("C1","capacitor.linear","capacitor.rated_linear",
+                        ["nameplate.voltage"=>"50"],["rating.electrical.capacitance"=>"0.000005"]),
                     ("Q1","breaker.dc.open","breaker.dc.rated_open",
                         ["nameplate.voltage"=>"48","nameplate.current"=>"10"],Pair{String,String}[]),
                     ("W1","cable.dc.length","cable.dc.rated",
@@ -79,7 +84,7 @@
                 @test_throws ServiceError apply(tag,"commit","model.id"=>rated)
                 @test_throws ServiceError apply(tag,"commit","model.id"=>rated,first(first(extra))=>"0",extra[2:end]...)
                 @test_throws ServiceError apply(tag,"commit","model.id"=>"transformer.two_winding")
-                if circuit && tag != "R1"
+                if circuit && occursin(".dc.",rated)
                     @test_throws ServiceError apply(tag,"commit","model.id"=>replace(rated,".dc."=>"."),extra...)
                     @test_throws ServiceError apply(tag,"commit","model.id"=>rated,extra...,"nameplate.frequency"=>"50")
                 end
@@ -107,7 +112,7 @@
                 project = open_project(path).value.project
                 for asset in project.asset_library.assets
                     props = Dict(string(item.path)=>item.value for item in asset.common)
-                    props["model.id"] == "resistor.rated_linear" && continue
+                    props["model.id"] in ("resistor.rated_linear","inductor.rated_linear") && continue
                     voltage = props["nameplate.voltage"].quantity
                     @test voltage.orientation == AIMORAProject.OrientationScalar
                     @test voltage.unit == AIMORAProject.UnitId("V")
