@@ -5,6 +5,72 @@ using AIMORAProject, AIMORAService, Test
 const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORACases",
     "examples", "core", "industrial_feeder", "pump_station.aimora.yaml")
 
+@testset "Step voltage and explicit circuit reference on a compact drawing" begin
+    mktempdir() do root
+        @test !haskey(AIMORAService._FIXED_PORT_FAMILIES,AIMORAService._authoring_type("equipment.power.ground"))
+        path = joinpath(root,"step.aimora.yaml")
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"test.sock"),
+            session_token=repeat("b",64),allowed_roots=[root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:req)),method,args).result
+        stage = send("project.create",Dict("path"=>path,"name"=>"Source","mode"=>"circuit"))
+        pid = stage["project_id"]
+        library = stage["equipment_library"]
+        function edit(op, ids, points; attrs=Dict())
+            result = send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+                "transaction_id"=>string(gensym(:op)),"operation"=>op,"semantic_ids"=>ids,
+                "points"=>points,"attributes"=>attrs))
+            @test result["status"] == "accepted"
+            stage = result
+        end
+        owners = String[]
+        for (i,(symbol,model)) in enumerate((("power.step_voltage_source","source.step_voltage"),
+                ("power.ground","reference.circuit")))
+            family = "aimora://catalog/system/$symbol@1.0.0"
+            option = only(library[family]["models"])
+            @test option["id"] == model
+            fields = option["required"]
+            if i == 1
+                @test only(fields)["default"] == "1"
+                @test only(fields)["orientation"] == "instantaneous"
+            else
+                @test isempty(fields)
+            end
+            inputs = Dict("nameplate.step_voltage"=>"0")
+            attrs = Dict{String,Any}("catalog_id"=>family,"model_id"=>model,"model_inputs"=>inputs)
+            before = send("project.describe",Dict("project_id"=>pid))
+            @test_throws ServiceError edit("equipment.place",[family],[[100,i*100]];attrs)
+            @test send("project.describe",Dict("project_id"=>pid)) == before
+            empty!(inputs)
+            i == 1 && (inputs["nameplate.step_voltage"] = "2.5")
+            edit("equipment.place",[family],[[100,i*100]];attrs)
+            push!(owners,only(row["owner_id"] for row in stage["equipment"] if !(row["owner_id"] in owners)))
+        end
+        source,reference = owners
+        pair = [source*".negative",reference*".connection"]
+        pin(id) = only(p for s in stage["drawing_scene"]["symbol_instances"]
+            for p in s["electrical_ports"] if p["id"] == id)
+        edit("conductor.connect",pair,[pin(id)["point"] for id in pair])
+        @test all(!pin(id)["open"] for id in pair)
+        @test pin(source*".positive")["open"]
+        @test !stage["can_run_transient"]
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        @test all(!pin(id)["open"] for id in pair)
+        @test !stage["can_run_transient"]
+        send("project.close",Dict("project_id"=>stage["project_id"]))
+        project = open_project(path).value.project
+        asset = canonical_asset(project,ProjectId(source))
+        q = only(p.value.quantity for p in asset.common if string(p.path) == "electrical.step_voltage")
+        @test q.unit == UnitId("V")
+        @test q.orientation == AIMORAProject.OrientationInstantaneous
+        @test q.value == parse_exact_decimal("2.5")
+        nodes = Dict(c.port.value=>c.node.value for c in project.graphs.physical_connections)
+        @test Set(keys(nodes)) == Set(pair)
+        @test nodes[first(pair)] == nodes[last(pair)]
+    end
+end
+
 @testset "Compact DC ratings and explicit cable length survive wiring and reopen" begin
     mktempdir() do root
         path = joinpath(root,"compact.aimora.yaml")

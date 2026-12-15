@@ -162,14 +162,42 @@ end
         larger_c = run_case("larger-C",capacitive["drawing_revision"])
         @test larger_c["time_s"] == larger_l["time_s"]
         @test maximum(abs,larger_c["current"]["values"]) > maximum(abs,larger_l["current"]["values"])
-        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>capacitive["drawing_revision"]))["saved"]
+        @test_throws ServiceError change("V1","rating.electrical.step_voltage"=>"0")
+        @test_throws ServiceError change("G1","nameplate.resistance"=>"1")
+        source = change("V1","rating.electrical.step_voltage"=>"2")
+        twice = run_case("twice-voltage",source["drawing_revision"])
+        @test twice["time_s"] == larger_c["time_s"]
+        for channel in ("current","voltage")
+            @test twice[channel]["values"] == 2 .* larger_c[channel]["values"]
+        end
+        restore = change("V1","rating.electrical.step_voltage"=>"1")
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>restore["drawing_revision"]))["saved"]
         send("project.close",Dict("project_id"=>pid))
         opened = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
         pid = opened["project_id"]
         saved = run_case("reopened",opened["revision"])
         @test all(saved[k] == larger_c[k] for k in ("time_s","current","voltage"))
         send("project.close",Dict("project_id"=>pid))
-        for (tag,key) in (("L1","terminal.in.phases"),("C1","model.definition_sha256"))
+        saved_project = open_project(path).value.project
+        for (tag,model,roles) in (("V1","source.step_voltage",("positive","negative")),
+                ("G1","reference.circuit",("connection",)))
+            id = only(row["owner_id"] for row in opened["equipment"] if row["name"] == tag)
+            props = Dict(string(item.path)=>item.value for item in canonical_asset(saved_project,ProjectId(id)).common)
+            @test props["model.id"] == model
+            @test props["model.version"] == "1.0.0"
+            @test all(props["terminal.$role.phases"] == "DC" for role in roles)
+            if tag == "V1"
+                step = props["electrical.step_voltage"].quantity
+                @test step.orientation == AIMORAProject.OrientationInstantaneous
+                @test step.value == parse_exact_decimal("1")
+                @test step.unit == UnitId("V")
+            else
+                @test props["terminal.connection.catalog_role"] == "terminal"
+                @test !any(startswith("electrical."),keys(props))
+            end
+        end
+        for (tag,key) in (("V1","terminal.positive.sequence"),("G1","terminal.connection.catalog_role"),
+                ("L1","terminal.in.phases"),("C1","model.definition_sha256"))
             data = copy(JSON3.read(read(path,String)))
             id = only(row["owner_id"] for row in opened["equipment"] if row["name"] == tag)
             asset = only(a for a in data[:semantic_views][:assets] if a[:identity][:id] == id)

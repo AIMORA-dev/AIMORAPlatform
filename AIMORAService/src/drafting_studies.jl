@@ -44,8 +44,9 @@ function _drafting_study_readiness(project)
     try
         settings = AIMORAProject._series_rlc_settings(project)
         input = AIMORAProject.series_rlc_study_input(project)
-        types = input.combined ? ("asset.shunt_capacitor",) :
-            ("asset.resistor","asset.inductor","asset.shunt_capacitor")
+        common = ("asset.step_voltage_source","asset.shunt_capacitor")
+        types = input.combined ? common :
+            (common...,"asset.resistor","asset.inductor","asset.circuit_reference")
         for type in types
             asset = AIMORAProject._series_rlc_asset(project,type)
             options = _fixed_port_models(asset)

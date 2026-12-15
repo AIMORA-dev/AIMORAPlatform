@@ -34,7 +34,9 @@ const _FIXED_PORT_FAMILIES = let
         options = _placement_models(spec.id,ac)
         # Legacy equipment.<symbol> records represent the three-phase drawing
         # when both domains use the same symbol. Compact assets have explicit types.
-        keys = ac || !haskey(_AC_SPECIFICATIONS,spec.id) ?
+        # A grounding symbol alone never identifies the circuit reference.
+        legacy = ac || (!haskey(_AC_SPECIFICATIONS,spec.id) && model["family"] != "circuit_reference")
+        keys = legacy ?
             (_authoring_type(spec.model), _authoring_type("equipment." * spec.symbol)) :
             (_authoring_type(spec.model),)
         for key in keys
@@ -48,9 +50,10 @@ const _FIXED_PORT_FAMILIES = let
     families
 end
 function _fixed_port_models(asset)
-    # The original combined R–L example uses a fixed caption and a different
-    # capacitor record schema. Preserve its unbound Inspector path.
-    if asset.asset_type == _authoring_type("asset.shunt_capacitor") && isnothing(asset.catalog) &&
+    # The original combined R–L example uses fixed captions and a different
+    # record schema. Preserve its unbound source and capacitor Inspector paths.
+    if asset.asset_type in (_authoring_type("asset.shunt_capacitor"),_authoring_type("asset.step_voltage_source")) &&
+        isnothing(asset.catalog) &&
         !any(p -> startswith(string(p.path),"model.") || startswith(string(p.path),"terminal."),asset.common)
         return ()
     end
@@ -61,6 +64,13 @@ end
 function _model_editor_path(field)
     path = get(field,"path","nameplate." * field["field"])
     return startswith(path,"electrical.") || path == "nameplate.output" ? "rating." * path : path
+end
+
+function _fixed_orientation(field)
+    orientation = get(field,"orientation","scalar")
+    orientation == "scalar" && return AIMORAProject.OrientationScalar
+    orientation == "instantaneous" && return AIMORAProject.OrientationInstantaneous
+    _nameplate_error("Resolve the unsupported quantity orientation in the equipment definition.")
 end
 
 function _validate_fixed_values(model, values)
@@ -77,7 +87,7 @@ function _validate_fixed_values(model, values)
         value = values[path]
         value isa AIMORAProject.PhysicalValue{AIMORAProject.ScalarQuantity} &&
             isnothing(value.uncertainty) && isnothing(value.quantity.base) &&
-            value.quantity.orientation == AIMORAProject.OrientationScalar &&
+            value.quantity.orientation == _fixed_orientation(field) &&
             value.quantity.value isa AIMORAProject.ExactDecimal &&
             value.quantity.unit == AIMORAProject.UnitId(field["unit"]) &&
             value.quantity.value.coefficient > 0 ||
@@ -182,7 +192,7 @@ function _fixed_port_inputs!(desired, inputs, current, target; placement=false)
             delete!(desired,path)
         else
             numeric = try
-                _authoring_value(strip(value),field["unit"]; orientation=AIMORAProject.OrientationScalar)
+                _authoring_value(strip(value),field["unit"]; orientation=_fixed_orientation(field))
             catch err
                 err isa Union{ArgumentError,AIMORAProject.SemanticValidationError,OverflowError} || rethrow()
                 _nameplate_error("Enter a positive number for $(field["label"]) in $(field["unit"]).")
