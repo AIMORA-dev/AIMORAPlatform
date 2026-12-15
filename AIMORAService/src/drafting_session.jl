@@ -857,11 +857,16 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             x, y = display_point(projection.position)
             horizontal = iszero(mod(rotation.numerator, 180))
             below = horizontal && symbol.id in ("passive.resistor", "passive.inductor",
-                "network.cable", "switching.circuit_breaker", "power.busbar")
+                "network.cable", "switching.circuit_breaker", "switching.disconnector",
+                "machine.synchronous_generator", "power.busbar")
             scale = parse(Float64,string(projection.scale))
             offset = below ? (-18, 19 * scale) : (14 * scale, 4)
             if symbol.id == "power.busbar_span"
                 offset = horizontal ? (110 * scale + 10, 4) : (14, -110 * scale)
+                caption *= " · visual only"
+            elseif symbol.id == "switching.disconnector"
+                caption *= " · OPEN\nvisual only"
+            elseif symbol.id in ("machine.synchronous_generator","power.grid_supply")
                 caption *= " · visual only"
             elseif symbol.id == "switching.circuit_breaker"
                 caption *= " · OPEN · visual only"

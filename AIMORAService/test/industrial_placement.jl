@@ -160,8 +160,19 @@ end
         for view in ("model.overview", "model.panel")
             opened = view == "model.overview" ? initial : edit("view.switch"; attrs=Dict("view_id"=>view))
             library = opened["equipment_library"]
+            @test length(library) == 22
+            @test count(row -> row["available"], values(library)) == 9
+            supply = library[catalog("power.source")]
+            @test supply["available"]
+            @test supply["terminals"] == ["terminal"]
+            @test [model["id"] for model in supply["models"]] == ["supply.grid","supply.nominal_grid"]
             @test all(library[catalog(id)]["available"] for id in ("power.busbar","switching.circuit_breaker",
                 "network.cable","transformer.two_winding","machine.induction_motor","load.static"))
+            @test library[catalog("machine.synchronous_generator")]["available"]
+            disconnect = library[catalog("switching.disconnector")]
+            @test disconnect["available"]
+            @test [m["id"] for m in disconnect["models"]] == ["disconnector.open","disconnector.rated_open"]
+            @test all(m["terminals"] == ["incoming","outgoing"] for m in disconnect["models"])
             @test !library[catalog("network.overhead_line")]["available"]
             loads = library[catalog("load.static")]["models"]
             @test [m["id"] for m in loads] == ["load.static","load.rated_static"]
@@ -218,7 +229,41 @@ end
         with_motor, motor = place_asset(panel, "machine.induction_motor", [150,340], 0)
         @test any(row -> row["owner_id"] == motor, with_motor["equipment"])
         @test edit("edit.undo")["drawing_scene"] == panel["drawing_scene"]
-        stage, breaker = place_asset(panel, "switching.circuit_breaker", [420,500], 180)
+        family = catalog("machine.synchronous_generator")
+        generator_inputs = Dict("nameplate.voltage"=>"0.4","nameplate.apparent_output"=>"0.25",
+            "nameplate.frequency"=>"50")
+        generator_stage = edit("equipment.place",[family],[[100,400]];attrs=Dict("catalog_id"=>family,
+            "model_id"=>"generator.rated_synchronous","model_inputs"=>generator_inputs))
+        prior_ids = Set(r["owner_id"] for r in panel["equipment"])
+        generator = only(r for r in generator_stage["equipment"] if !(r["owner_id"] in prior_ids))
+        stator = only(s for s in generator_stage["drawing_scene"]["symbol_instances"]
+            if s["owner_id"] == generator["owner_id"])
+        @test only(stator["electrical_ports"])["id"] == generator["owner_id"] * ".terminal"
+        @test any(get(item,"text","") == generator["name"] * " · visual only"
+            for item in generator_stage["drawing_scene"]["items"])
+        gen_doc = send("inspector.describe",Dict("project_id"=>pid,"view_id"=>"model.panel",
+            "asset_id"=>generator["owner_id"],"projection_id"=>stator["projection_id"]))
+        @test occursin("stator",gen_doc["values"]["terminal.terminal"]["value"])
+        @test all(gen_doc["values"][k]["value"] == v for (k,v) in generator_inputs)
+        @test !generator_stage["can_run_transient"]
+        @test edit("edit.undo")["drawing_scene"] == panel["drawing_scene"]
+        restored = edit("edit.redo")
+        @test restored["drawing_scene"] == generator_stage["drawing_scene"]
+        stage, breaker = place_asset(restored, "switching.circuit_breaker", [420,500], 180)
+        stage, generator_breaker = place_asset(stage, "switching.circuit_breaker", [200,400], 0)
+        supply_family = catalog("power.source")
+        supply_values = Dict("nameplate.voltage"=>"0.4","nameplate.frequency"=>"50")
+        supply_attrs = Dict{String,Any}("catalog_id"=>supply_family,"model_id"=>"supply.nominal_grid",
+            "model_inputs"=>supply_values,"rotation"=>90)
+        existing = Set(r["owner_id"] for r in stage["equipment"])
+        stage = edit("equipment.place",[supply_family],[[300,400]];attrs=supply_attrs)
+        source = only(r["owner_id"] for r in stage["equipment"] if !(r["owner_id"] in existing))
+        grid = only(s for s in stage["drawing_scene"]["symbol_instances"] if s["owner_id"] == source)
+        @test only(grid["electrical_ports"])["point"] == [290,400]
+        @test !stage["can_run_transient"]
+        stage, isolator = place_asset(stage, "switching.disconnector", [360,500], 180)
+        @test only(row["name"] for row in stage["equipment"] if row["owner_id"] == isolator) == "QS1"
+        @test any(get(item,"text","") == "QS1 · OPEN\nvisual only" for item in stage["drawing_scene"]["items"])
         stage, cable = place_asset(stage, "network.cable", [280,500], 180)
         default_stage, default_load = place_asset(stage, "load.static", [130,500], 270)
         default_symbol = only(s for s in default_stage["drawing_scene"]["symbol_instances"]
@@ -249,7 +294,10 @@ end
             return only(t for t in item["electrical_ports"] if t["id"] == owner * "." * role)
         end
         pairs = [(("asset.q35","outgoing"), (breaker,"incoming")),
-            ((breaker,"outgoing"), (cable,"from")), ((cable,"to"), (load,"supply"))]
+            ((breaker,"outgoing"), (isolator,"incoming")),
+            ((isolator,"outgoing"), (cable,"from")), ((cable,"to"), (load,"supply")),
+            ((generator["owner_id"],"terminal"), (generator_breaker,"incoming")),
+            ((generator_breaker,"outgoing"), (source,"terminal"))]
         for (i, pair) in enumerate(pairs)
             pins = [terminal(stage, endpoint...) for endpoint in pair]
             @test all(p -> p["open"], pins)
@@ -273,6 +321,30 @@ end
             return nodes
         end
         nodes = check_leads(stage)
+        isolation = only(item for item in stage["drawing_scene"]["symbol_instances"] if item["owner_id"] == isolator)
+        identity = Dict("project_id"=>pid,"asset_id"=>isolator)
+        inspect_switch() = send("inspector.describe",merge(identity,Dict("view_id"=>"model.panel",
+            "projection_id"=>isolation["projection_id"])))
+        @test inspect_switch()["values"]["model.id"]["value"] == "disconnector.open"
+        function rate_switch(id,hz)
+            edits = [Dict("path"=>k,"value"=>v) for (k,v) in
+                (("model.id",id),("nameplate.voltage","0.4"),("nameplate.current","32"),
+                 ("nameplate.frequency",hz))]
+            send("inspector.commit",merge(identity,Dict("base_revision"=>inspect_switch()["revision"],"edits"=>edits)))
+        end
+        before = send("project.describe",Dict("project_id"=>pid))
+        @test_throws ServiceError rate_switch("breaker.rated_open","50")
+        @test_throws ServiceError rate_switch("disconnector.rated_open","0")
+        @test send("project.describe",Dict("project_id"=>pid)) == before
+        rated = rate_switch("disconnector.rated_open","50")
+        @test rated["status"] == "accepted"
+        revision[] = rated["drawing_revision"]
+        @test check_leads(rated) == nodes
+        @test inspect_switch()["values"]["model.id"]["value"] == "disconnector.rated_open"
+        @test check_leads(edit("edit.undo")) == nodes
+        @test inspect_switch()["values"]["model.id"]["value"] == "disconnector.open"
+        @test check_leads(edit("edit.redo")) == nodes
+        @test inspect_switch()["values"]["model.id"]["value"] == "disconnector.rated_open"
         moved = edit("modify.move", [cable], [[280,500],[300,500]])
         @test check_leads(moved) == nodes
         rotated = edit("modify.rotate_quarter", [cable], [[300,500]])
@@ -305,6 +377,36 @@ end
         connections = Dict(c.port.value=>c.node.value for c in project.graphs.physical_connections)
         for (pair, node) in zip(pairs, nodes), endpoint in pair
             @test connections[join(endpoint, ".")] == node
+        end
+        grid_props = Dict(string(item.path)=>item.value for item in canonical_asset(project,ProjectId(source)).common)
+        @test grid_props["model.id"] == "supply.nominal_grid"
+        @test grid_props["terminal.terminal.catalog_role"] == "terminal"
+        @test grid_props["terminal.terminal.phases"] == "ABC"
+        @test only(filter(k -> startswith(k,source * "."),collect(keys(connections)))) == source * ".terminal"
+        for (key,unit) in (("nameplate.frequency","Hz"),("nameplate.voltage","kV"))
+            @test grid_props[key].quantity.unit == UnitId(unit)
+            @test grid_props[key].quantity.value == parse_exact_decimal(supply_values[key])
+        end
+        generator_id = generator["owner_id"]
+        @test !haskey(connections,generator_id * ".shaft")
+        ratings = Dict(string(item.path)=>item.value for item in canonical_asset(project,ProjectId(generator_id)).common)
+        @test ratings["model.id"] == "generator.rated_synchronous"
+        @test ratings["terminal.terminal.catalog_role"] == "stator"
+        @test ratings["terminal.terminal.phases"] == "ABC"
+        for (key,unit) in (("nameplate.apparent_output","MVA"),("nameplate.frequency","Hz"),("nameplate.voltage","kV"))
+            @test ratings[key].quantity.unit == UnitId(unit)
+            @test ratings[key].quantity.value == parse_exact_decimal(generator_inputs[key])
+        end
+        @test connections[isolator * ".incoming"] != connections[isolator * ".outgoing"]
+        plate = Dict(string(item.path)=>item.value for item in canonical_asset(project,ProjectId(isolator)).common)
+        @test plate["model.id"] == "disconnector.rated_open"
+        @test plate["terminal.incoming.catalog_role"] == "line"
+        @test plate["terminal.outgoing.catalog_role"] == "load"
+        @test plate["terminal.incoming.phases"] == plate["terminal.outgoing.phases"] == "ABC"
+        for (field,value,unit) in (("current","32","A"),("voltage","0.4","kV"),("frequency","50","Hz"))
+            q = plate["nameplate." * field].quantity
+            @test q.unit == UnitId(unit)
+            @test q.value == parse_exact_decimal(value)
         end
         @test connections["asset.w21.from"] == "node.feed"
         @test connections["asset.w21.to"] == "node.panel"
