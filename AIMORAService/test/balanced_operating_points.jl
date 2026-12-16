@@ -78,6 +78,36 @@ include(joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","exampl
         @test all(row["valid"] for row in values(stage["balanced_feeder"]))
         @test_throws ServiceError solve(initial,"Other")
         base = run("base","Base",392.59685,55.70873,1.606825)
+        @testset "Unsupported requests preserve the displayed operating point" begin
+            before = plots()
+            request = Dict("project_id"=>pid,"base_revision"=>initial,"scenario"=>"Peak")
+            options = Dict("study"=>"unbalanced_power_flow","representation"=>"phase_domain",
+                "fidelity"=>"conductor_tree")
+            for extra in (options,Dict("study"=>false),Dict("unknown"=>nothing),
+                          (Dict(k=>v) for (k,v) in options)...)
+                rejection = try
+                    send("study.run",merge(request,extra))
+                    nothing
+                catch err
+                    err isa ServiceError || rethrow()
+                    err
+                end
+                @test rejection isa ServiceError && rejection.code == "STUDY_REJECTED" &&
+                    occursin("balanced radial",rejection.message)
+            end
+            @test plots() == before
+        end
+        @testset "Check the operating point before presentation" begin
+            flow = AIMORAService.AIMORA.PowerFlowStudy
+            case = AIMORAService._balanced_case(open_project(path).value.project,"Base",initial)
+            point = Base.invokelatest(flow.run_power_flow,case)
+            @test AIMORAService._feeder_result(case,point)["terminals"] == base["terminals"]
+            other = AIMORAService._balanced_case(open_project(path).value.project,"Peak",initial)
+            @test_throws ServiceError AIMORAService._feeder_result(other,point)
+            t = first(point.terminals)
+            point.terminals[1] = flow.TerminalResult(t.id,t.bus,t.current_a+1,t.p_kw,t.q_kvar)
+            @test_throws ServiceError AIMORAService._feeder_result(case,point)
+        end
         peak = run("peak","Peak",388.50879,83.70728,3.703461)
         @test_throws ServiceError edit("study.edit_demand",["L35"];attrs=Dict("scenario"=>"Base","p_kw"=>"45"))
         @test send("project.describe",Dict("project_id"=>pid))["revision"] == initial
