@@ -468,7 +468,7 @@ function _plan_direct_conductor(project::CanonicalProject, action::ProjectId, vi
         junction_projection = isempty(common_contacts) ? (semantic_projection, drawing_projection) : nothing)
 end
 
-function _plan_direct_conductor_replay(project::CanonicalProject, action::ProjectId, commands)
+function _plan_direct_conductor_replay(project::CanonicalProject, action::ProjectId, commands; projection_only = false)
     replay = ProjectCommand[]
     for command in commands
         patch = command.patch
@@ -487,10 +487,16 @@ function _plan_direct_conductor_replay(project::CanonicalProject, action::Projec
         else
             false
         end
+        if projection_only
+            allowed = (patch isa AddGraphElementPatch && patch.element isa ViewProjection) ||
+                (patch isa RemoveGraphElementPatch && patch.kind == GraphViewProjectionElement) ||
+                (patch isa AddDrawingRecordPatch && patch.record isa DrawingProjection) ||
+                (patch isa RemoveDrawingRecordPatch && drawing_record(project.drawings, patch.owner) isa DrawingProjection)
+        end
         allowed || _semantic_fail(:invalid_conductor_history, "History may only replay the retained conductor edit.")
         push!(replay, _semantic_sld_command(action, length(replay) + 1, "conductor_history", patch))
     end
-    return _semantic_sld_plan(project, replay; physical_topology_changed = true)
+    return _semantic_sld_plan(project, replay; physical_topology_changed = !projection_only)
 end
 
 

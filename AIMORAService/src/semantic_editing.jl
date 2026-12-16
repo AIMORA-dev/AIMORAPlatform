@@ -95,7 +95,10 @@ end
 
 const _SEMANTIC_EDIT_OPERATIONS = Set([
     "equipment.place",
+    "study.edit_demand",
     "conductor.connect",
+    "busbar.convert",
+    "busbar.add_taps",
     "junction.update",
     "projection.edit",
     "route.edit",

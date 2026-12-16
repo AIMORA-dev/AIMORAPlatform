@@ -441,7 +441,7 @@ end
 function _equipment_model_edit(project, action, owner, edits)
     p = AIMORAProject
     asset = p.canonical_asset(project, owner)
-    options = _fixed_port_models(asset)
+    options = _available_contact_models(_fixed_port_models(asset),_is_balanced_feeder(project))
     if !isempty(options)
         return _fixed_port_edit(project, action, asset, options, edits)
     end
@@ -664,11 +664,12 @@ function _model_previews(models; projection = nothing)
         specs = get(model, "mode", "three-phase AC") == "compact" ?
             _AUTHORING_SPECIFICATIONS : _AC_SPECIFICATIONS
         item["snap_role"] = get(model,"common_node",false) ? first(model["terminals"]) : first(specs[model["catalog"]].terminals)
+        contact_state = get(model,"contact_state",nothing)
         if !isnothing(projection)
             symbol = _DRAFTING_SYMBOL_LIBRARY.symbols[model["symbol"]]
-            variant = AIMORASymbols.select_variant(symbol; state = symbol.default_state, level_of_detail = "detail")
+            variant = AIMORASymbols.select_variant(symbol; state = something(contact_state, symbol.default_state), level_of_detail = "detail")
             item["projection_transform"] = _drawing_symbol_projection_matrix(projection, variant)
         end
-        _equipment_preview!(item, model["symbol"])
+        _equipment_preview!(item, model["symbol"]; contact_state)
     end for model in models]
 end

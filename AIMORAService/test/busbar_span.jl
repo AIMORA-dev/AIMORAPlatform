@@ -66,6 +66,16 @@ using AIMORAProject, AIMORAService, Test
         @test edit("edit.redo")["drawing_scene"] == both
         function check(s=scene())
             @test all(t -> pin(t,s)["open"],taps[2:4])
+            bus_id = symbol(bus,s)["geometry_id"]
+            bar = only(g for g in s["symbol_geometries"] if g["geometry_id"] == bus_id)
+            marks = sort([m for m in bar["primitives"] if m["kind"] == "circle"];
+                by = m -> first(only(m["points"])))
+            @test length(marks) == 5
+            for (id, mark) in zip(taps,marks)
+                free = pin(id,s)["open"]
+                @test (mark["fill_color"] == "#00000000") == free
+                @test (mark["stroke_width"] >= 2 * only(mark["radii"])) == !free
+            end
             nodes = String[]
             for id in (taps[1],taps[5],terminals...)
                 @test !pin(id,s)["open"]
@@ -129,6 +139,124 @@ using AIMORAProject, AIMORAService, Test
             if c.port.value in crossing]))
         @test separate != node
         @test attached == Set([taps[1],taps[5],terminals...])
+    end
+end
+
+@testset "Explicit conversion of the LP-2 board preserves existing ways" begin
+    mktempdir() do root
+        path = joinpath(root,"panel.aimora.yaml")
+        cp(joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","examples",
+            "core","industrial_feeder","pump_station.aimora.yaml"),path)
+        chmod(path,0o600)
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"test.sock"),
+            session_token=repeat("b",64),allowed_roots=[root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:req)),method,args).result
+        open_saved() = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        stage = open_saved()
+        pid = stage["project_id"]
+        function edit(op, ids=String[], points=[]; attrs=Dict())
+            result = send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+                "transaction_id"=>string(gensym(:op)),"operation"=>op,"semantic_ids"=>ids,
+                "points"=>points,"attributes"=>attrs))
+            @test result["status"] == "accepted"
+            stage = result
+        end
+        panel() = edit("view.switch";attrs=Dict("view_id"=>"model.panel"))
+        scene() = stage["drawing_scene"]
+        original = open_project(path).value.project
+        overview = scene()
+        panel()
+        line = "line.panel.distribution"
+        node = "node.distribution"
+        lead = "wire.panel.Q30.outgoing"
+        baseline = scene()
+        taps(s=scene()) = [only(i["electrical_ports"]) for i in s["symbol_instances"]
+            if get(i,"bus_section","") == line]
+        @test isempty(taps())
+        @test_throws ServiceError edit("busbar.convert",[line,"wire.panel.Q30.incoming"])
+        @test_throws ServiceError edit("busbar.add_taps",[line],[[140,223]])
+        @test edit("busbar.convert",[line,lead])["invalidations"] == ["views"]
+        @test all(t -> t["id"] == node && !t["open"], taps())
+        @test sort([t["point"][1] for t in taps()]) == [75,210,350,465,575]
+        @test count(r -> get(r,"electrical_node","") == node, scene()["items"]) == 6
+        converted = scene()
+        @test edit("edit.undo")["drawing_scene"] == baseline
+        @test edit("edit.redo")["drawing_scene"] == converted
+        before = send("project.describe",Dict("project_id"=>pid))
+        @test_throws ServiceError edit("busbar.convert",[line,lead])
+        @test_throws ServiceError edit("busbar.add_taps",[line],[[140,223],[210,223]])
+        @test_throws ServiceError edit("busbar.add_taps",[line],[[140,222]])
+        @test_throws ServiceError edit("busbar.add_taps",[line],[[640,223]])
+        @test_throws ServiceError edit("modify.erase",[line])
+        @test_throws ServiceError edit("modify.move",[line],[[0,0],[0,20]])
+        @test send("project.describe",Dict("project_id"=>pid)) == before
+        run = Dict{String,Any}("first_x"=>"140","count"=>2,"spacing"=>"140")
+        @test_throws ServiceError edit("busbar.add_taps",[line]; attrs=merge(run,Dict("spacing"=>"0")))
+        edit("busbar.add_taps",[line];attrs=run)
+        @test count(t -> t["open"], taps()) == 2
+        @test edit("edit.undo")["drawing_scene"] == converted
+        edit("edit.redo")
+        breaker = "aimora://catalog/system/switching.circuit_breaker@1.0.0"
+        placed = edit("equipment.place",[breaker],[[140,266]];attrs=Dict("catalog_id"=>breaker,"rotation"=>90))
+        owner = placed["selected_equipment_id"]
+        incoming = owner * ".incoming"
+        pin = only(p for i in scene()["symbol_instances"] if i["owner_id"] == owner
+            for p in i["electrical_ports"] if p["id"] == incoming)
+        @test_throws ServiceError edit("conductor.connect",[node,incoming],[[141,223],pin["point"]])
+        edit("conductor.connect",[node,incoming],[[140,223],pin["point"]])
+        function check(s)
+            @test length(taps(s)) == 7
+            geometry(open) = unique(i["geometry_id"] for i in s["symbol_instances"]
+                if get(i,"bus_section","") == line && only(i["electrical_ports"])["open"] == open)
+            @test only(geometry(true)) != only(geometry(false))
+            joined = only(geometry(false))
+            dot = only(only(g for g in s["symbol_geometries"] if g["geometry_id"] == joined)["primitives"])
+            @test dot["stroke_width"] >= 2 * only(dot["radii"])
+            @test any(i -> get(i,"text","") == "Bus dot joined, ring free",s["items"])
+            for i in s["symbol_instances"]
+                get(i,"bus_section","") == line || continue
+                pin = only(i["electrical_ports"])
+                @test i["transform"][5:6] == pin["point"]
+                @test i["transform"][1] == (pin["open"] ? 2.5 : 1.0)
+            end
+            @test only(t["point"] for t in taps(s) if t["open"]) == [280,223]
+            @test count(r -> get(r,"electrical_node","") == node, s["items"]) == 7
+            @test any(i -> get(i,"text","") == "SPARE",s["items"])
+            @test any(i -> get(i,"text","") == "Q1\nOPEN",s["items"])
+            @test count(i -> get(i,"text","") == "Visual-only equipment.",s["items"]) == 1
+            @test !any(i -> occursin("visual only", get(i,"text","")),s["items"])
+            @test any(i -> get(i,"text","") == "LP-2   /   400 V",s["items"])
+        end
+        check(scene())
+        saved = scene()
+        edit("modify.erase",["text.panel.limit2"])
+        @test any(i -> get(i,"text","") == "Q1\nOPEN\nvisual only",scene()["items"])
+        @test edit("edit.undo")["drawing_scene"] == saved
+        replace = Dict{String,Any}("first_x"=>"260","count"=>3,"spacing"=>"20","replace_unused"=>true)
+        @test_throws ServiceError edit("busbar.add_taps",[line]; attrs=merge(replace,Dict("first_x"=>"140")))
+        edit("busbar.add_taps",[line];attrs=replace)
+        @test sort([t["point"][1] for t in taps() if t["open"]]) == [260,280,300]
+        @test count(t -> !t["open"], taps()) == 6
+        @test edit("edit.undo")["drawing_scene"] == saved
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == saved
+        check(scene())
+        sheets = send("project.describe",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+            "sheet_range"=>Dict("first"=>1,"last"=>2)))["pages"]
+        @test length(sheets) == 2
+        plots = [only(p["scene"]["paper"]["viewports"])["model"] for p in sheets]
+        check(last(plots))
+        @test all(s -> any(i -> get(i,"text","") == "85 m",s["items"]),plots)
+        project = open_project(path).value.project
+        @test all(c -> c in project.graphs.physical_connections,original.graphs.physical_connections)
+        @test all(r -> r in project.drawings.routes,original.drawings.routes)
+        @test only(c.node.value for c in project.graphs.physical_connections if c.port.value == incoming) == node
+        @test !any(c -> c.port.value == owner * ".outgoing",project.graphs.physical_connections)
     end
 end
 end

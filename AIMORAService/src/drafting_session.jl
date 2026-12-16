@@ -10,6 +10,16 @@ const _DRAFTING_LAYOUT_MODES = Dict(
     "layout.incremental" => AIMORALayout.LayoutIncremental,
 )
 
+# Only presentation strings are retained. The immutable project owns inputs,
+# and changing its revision makes these captions ineligible for every view.
+struct FeederDisplay
+    revision::String
+    scenario::String
+    signature::String
+    captions::Dict{String,String}
+    receiving::Dict{String,Tuple{String,String}}
+end
+
 """Canonical Julia drawing state owned by one open service project."""
 mutable struct DraftingSession
     revision::AIMORAProject.ProjectRevision
@@ -22,17 +32,22 @@ mutable struct DraftingSession
     saved_resolved_hash::AIMORAProject.ContentDigest
     revision_number::UInt64
     symbol_conventions::Dict{String,String}
+    feeder_display::Union{Nothing,FeederDisplay}
 end
 
 DraftingSession(revision::AIMORAProject.ProjectRevision, view::AIMORAProject.ProjectId,
     layer::AIMORAProject.ProjectId, limits::ServiceLimits, saved_revision::String;
     inline_updates::Bool = false) =
     DraftingSession(revision, view, layer, limits, saved_revision, DraftingHistory(),
-        inline_updates, revision.resolved_hash, UInt64(1), Dict{String,String}())
+        inline_updates, revision.resolved_hash, UInt64(1), Dict{String,String}(), nothing)
 
 include("drafting_inspection.jl")
 
 drafting_revision(session::DraftingSession) = "sha256:" * session.revision.id.sha256
+function _current_feeder_display(session)
+    result = session.feeder_display
+    return !isnothing(result) && result.revision == drafting_revision(session) ? result : nothing
+end
 
 function register_drafting_session!(
     state::ServiceState, project_id::AbstractString,
@@ -212,10 +227,11 @@ function _drawing_symbol_local_matrix(variant)
         Float64(local_transform.translation.y.value))
 end
 
-function _drawing_symbol_projection_matrix(projection, variant)
+function _drawing_symbol_projection_matrix(projection, variant; marker_scale = 1.0)
     local_matrix = _drawing_symbol_local_matrix(variant)
+    scale = parse(Float64, string(projection.scale)) * marker_scale
     projected = _drawing_symbol_matrix(
-        parse(Float64, string(projection.scale)), parse(Float64, string(projection.scale)),
+        scale, scale,
         parse(Float64, string(projection.rotation_degrees)),
         parse(Float64, string(projection.position.x)), parse(Float64, string(projection.position.y)))
     a, b, c, d, x, y = local_matrix
@@ -260,6 +276,27 @@ function _drawing_symbol_geometry(symbol, state, level_of_detail, geometry_key)
         "geometry_id" => string(geometry_key), "symbol_id" => symbol.id,
         "content_sha256" => symbol.canonical_hash, "primitives" => primitives),
         variant
+end
+
+# Retained canvas and plot render symbols as strokes. A circle stroked to
+# its centre gives a solid contact even on a monochrome plot. Match named
+# ports in local coordinates so rotation and binding order cannot swap taps.
+function _board_contact_geometry!(geometry, symbol, connected, signature)
+    for mark in geometry["primitives"]
+        mark["kind"] == "circle" || continue
+        occupied = if symbol.id == "power.busbar_span"
+            x, y = only(mark["points"])
+            port = only(port for port in symbol.ports if
+                port.position.x.value == x && port.position.y.value == y)
+            port.id in connected
+        else
+            true
+        end
+        mark["radii"] = [occupied ? 1.5 : 5.0]
+        mark["stroke_width"] = occupied ? 3.0 : 1.5
+        mark["fill_color"] = occupied ? mark["stroke_color"] : "#00000000"
+    end
+    geometry["content_sha256"] = bytes2hex(SHA.sha256(codeunits(signature)))
 end
 
 function _drafting_equipment_caption(name, asset; electrical_only = false)
@@ -368,7 +405,7 @@ function _sheet_equipment_bindings(project, document, limits; plotting = false)
     return rows
 end
 
-function _drafting_scene(project, view_id, limits; layer_filter = nothing, plotting = false,
+function _drafting_scene(project, view_id, limits; layer_filter = nothing, plotting = false, feeder = nothing,
     conventions = Dict{String,String}(),
     point_count = Ref(0), port_count = Ref(0))
     items = Any[]
@@ -744,9 +781,16 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             push!(unsupported, owner_id)
         end
     end
+    sections = Dict(p.bus_section => graph_projections[p.semantic_projection].semantic_owner
+        for p in project.drawings.projections if p.view == view_id && !isnothing(p.bus_section))
+    occupied_taps = Set((route_nodes[r.semantic_connection],last(r.points)) for r in project.drawings.routes
+        if !isempty(sections) && r.view == view_id && haskey(route_nodes,r.semantic_connection))
     for entity in project.drawings.entities
         entity.container == view_id || continue
         render_entity(entity)
+        if haskey(sections,entity.identity.id) && entity.layer in visible_layers
+            items[end]["bus_section_node"] = sections[entity.identity.id].value
+        end
     end
     for route in project.drawings.routes
         route.view == view_id && route.layer in visible_layers || continue
@@ -754,10 +798,20 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         node_id = get(route_nodes, route.semantic_connection, nothing)
         isnothing(node_id) || (items[end]["electrical_node"] = node_id.value)
     end
+    local_ends = Dict{String,String}()
     for label in project.drawings.labels
-        label.view == view_id && label.layer in visible_layers || continue
+        label.view == view_id || continue
+        if !isnothing(feeder) && label.bound_field == "operating_point"
+            # End selection is an explicit terminal association, independent of
+            # projection order, coordinates, aliases and layer visibility.
+            endpoint = get(feeder.receiving,label.bound_owner.value,nothing)
+            isnothing(endpoint) || (local_ends[first(endpoint)] = last(endpoint))
+        end
+        label.layer in visible_layers || continue
         asset = isnothing(label.bound_owner) ? nothing : get(semantic_assets, label.bound_owner, nothing)
-        text = if !isnothing(asset) && label.bound_field in ("designator", "continuation")
+        text = if !isnothing(feeder) && label.bound_field == "operating_point"
+            feeder.scenario * "   /   Rev " * first(chopprefix(feeder.revision,"sha256:"),12)
+        elseif !isnothing(asset) && label.bound_field in ("designator", "continuation")
             AIMORAProject._circuit_device_name(project, asset)
         elseif !isnothing(asset) && label.bound_field == "nameplate"
             record = AIMORAProject.project_record(project, label.bound_owner)
@@ -771,6 +825,12 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         end
         add_item(label, "text", [label.anchor]; text)
     end
+    balanced = _is_balanced_feeder(project)
+    # Suppress repeated disclaimers only when the board's visible legend already prints
+    # the complete notice. A hidden layer, removed note or changed wording restores them.
+    board_notice = !isempty(sections) && any(label -> label.view == view_id &&
+        label.layer in visible_layers && isnothing(label.bound_owner) &&
+        label.text == "Visual-only equipment.", project.drawings.labels)
     for projection in project.drawings.projections
         projection.view == view_id && projection.layer in visible_layers || continue
         semantic_projection = get(graph_projections, projection.semantic_projection, nothing)
@@ -780,8 +840,12 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         end
         owner_id = semantic_projection.semantic_owner
         node = get(semantic_nodes, owner_id, nothing)
-        symbol_id = if !isnothing(node) && isempty(projection.terminal_bindings) &&
-            get(connection_counts, owner_id, 0) >= 2
+        board_tap = !isnothing(projection.bus_section)
+        free_tap = board_tap && !((owner_id, projection.position) in occupied_taps)
+        symbol_id = if free_tap
+            AIMORASymbols.ELECTRICAL_GRAPH_NODE_SYMBOL
+        elseif board_tap || (!isnothing(node) && isempty(projection.terminal_bindings) &&
+            get(connection_counts, owner_id, 0) >= 2)
             "power.junction"
         else
             _drafting_projection_symbol_id(get(semantic_assets, owner_id, nothing), node)
@@ -793,10 +857,26 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             continue
         end
         state = symbol.default_state
-        level_of_detail = get(conventions, owner_id.value, "detail")
+        if symbol.id == "switching.circuit_breaker" && balanced
+            device_asset = semantic_assets[owner_id]
+            options = _fixed_port_models(device_asset)
+            if !isempty(options)
+                model, _ = _fixed_port_model(project,device_asset,options)
+                state = get(model,"contact_state",state)
+            end
+        end
+        level_of_detail = free_tap ? "compact" : get(conventions, owner_id.value, "detail")
         haskey(symbol.variants, (state, level_of_detail)) || throw(ServiceError(
             "INVALID_PROJECT", "The selected graphic convention has no matching symbol variant."))
         geometry_signature = join((symbol.id, symbol.canonical_hash, state, level_of_detail), "\0")
+        connected = if symbol.id == "power.busbar_span"
+            sort!([b.visual_port for b in projection.terminal_bindings if b.terminal in wired_ports])
+        elseif board_tap && !free_tap
+            ["connection"]
+        end
+        if !isnothing(connected)
+            geometry_signature *= "\0board.contacts.v1\0" * join(connected, "\0")
+        end
         geometry_key = get(symbol_geometry_ids, geometry_signature, UInt64(0))
         if geometry_key == 0
             geometry_key = parse(UInt64, bytes2hex(SHA.sha256(codeunits(geometry_signature)))[1:16]; base = 16)
@@ -806,6 +886,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
                 "INTERNAL_ERROR", "Semantic symbol geometry identity collision."))
             geometry_signatures[geometry_key] = geometry_signature
             geometry, _ = _drawing_symbol_geometry(symbol, state, level_of_detail, geometry_key)
+            isnothing(connected) || _board_contact_geometry!(geometry, symbol, connected, geometry_signature)
             push!(symbol_geometries, geometry)
             symbol_geometry_ids[geometry_signature] = geometry_key
         end
@@ -817,8 +898,11 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         instance = Dict{String,Any}(
             "item_id" => scene_id, "owner_id" => owner_id.value,
             "projection_id" => presentation_id, "geometry_id" => string(geometry_key),
+            # A radius-two ring closes up over a two-unit board stroke at sheet fit.
+            # Enlarge only the unused contact marker, keeping its exact centre for snapping.
             "transform" => _drawing_symbol_projection_matrix(
-                projection, AIMORASymbols.select_variant(symbol; state, level_of_detail)))
+                projection, AIMORASymbols.select_variant(symbol; state, level_of_detail);
+                marker_scale = free_tap ? 2.5 : 1.0))
         rotation = AIMORAProject.exact_rational(projection.rotation_degrees)
         if any(binding -> binding.terminal in physical_ports, projection.terminal_bindings) &&
             isone(rotation.denominator) && mod(rotation.numerator, 360) in symbol.rotations
@@ -835,9 +919,18 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
                 "RESOURCE_TOO_LARGE", "The electrical terminal display budget was exceeded."))
             instance["electrical_ports"] = ports
         elseif haskey(semantic_nodes, owner_id)
-            instance["electrical_ports"] = [Dict("id" => owner_id.value, "label" => "Junction",
+            port_count[] += 1
+            port_count[] <= min(limits.max_semantic_points, 100_000) || throw(ServiceError(
+                "RESOURCE_TOO_LARGE", "The electrical terminal display budget was exceeded."))
+            port = Dict{String,Any}("id" => owner_id.value, "label" => "Junction",
                 "branch" => get(connection_counts, owner_id, 0) > 2,
-                "point" => display_point(projection.position))]
+                "point" => display_point(projection.position))
+            if board_tap
+                instance["bus_section"] = projection.bus_section.value
+                port["open"] = free_tap
+                port["label"] = port["open"] ? "Available board tap" : "Connected board tap"
+            end
+            instance["electrical_ports"] = [port]
         end
         asset = get(semantic_assets, owner_id, nothing)
         if !isnothing(asset) && !isnothing(asset.catalog) &&
@@ -863,15 +956,19 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             offset = below ? (-18, 19 * scale) : (14 * scale, 4)
             if symbol.id == "power.busbar_span"
                 offset = horizontal ? (110 * scale + 10, 4) : (14, -110 * scale)
-                caption *= " · visual only"
-            elseif symbol.id == "switching.disconnector"
-                caption *= " · OPEN\nvisual only"
-            elseif symbol.id in ("machine.synchronous_generator","power.grid_supply")
-                caption *= " · visual only"
-            elseif symbol.id == "switching.circuit_breaker"
-                caption *= " · OPEN · visual only"
-            elseif symbol.id in ("load.static", "power.busbar", "machine.induction_motor", "transformer.two_winding", "transformer.three_winding")
-                caption *= " · visual only"
+            end
+            if symbol.id in ("switching.circuit_breaker", "switching.disconnector")
+                contact = symbol.id == "switching.disconnector" ? "OPEN" : uppercase(state)
+                caption *= (horizontal || balanced ? " · " : "\n") * contact
+            end
+            feeder_device = balanced && symbol.id in ("power.grid_supply", "switching.circuit_breaker",
+                "load.static", "transformer.two_winding")
+            if !board_notice && !feeder_device && symbol.id in ("power.busbar_span", "switching.disconnector",
+                    "machine.synchronous_generator", "power.grid_supply", "switching.circuit_breaker",
+                    "load.static", "power.busbar", "machine.induction_motor", "transformer.two_winding",
+                    "transformer.three_winding")
+                caption *= symbol.id == "switching.disconnector" || (!horizontal &&
+                    symbol.id == "switching.circuit_breaker") ? "\nvisual only" : " · visual only"
             end
             # Stack generated labels beside vertical ways. A top-fed load leaves
             # space below the symbol. Preserve explicit drawing labels above.
@@ -880,6 +977,11 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             elseif symbol.id == "load.static" && mod(rotation.numerator, 360) == 180
                 offset = (-18, 19 * scale)
                 caption = replace(caption, " · " => "\n")
+            end
+            if !isnothing(feeder) && haskey(feeder.captions,owner_id.value)
+                caption *= "\n" * get(local_ends,owner_id.value,feeder.captions[owner_id.value])
+                asset.asset_type in _TRANSFORMER_TYPES && (offset = (18, -8))
+                symbol.id == "load.static" && (offset = (18, -6))
             end
             label_id = AIMORAProject.ProjectId(projection.identity.id.value * ".value_label")
             label = AIMORAProject.DrawingLabel(AIMORAProject.ObjectIdentity(label_id), view_id,
@@ -912,7 +1014,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         window.sheet == sheet.identity.id || continue
         corner, width, height = AIMORAProject.drawing_viewport_frame(sheet, window)
         model = _drafting_scene(project, window.view, limits; layer_filter = window.visible_layers,
-            plotting, point_count, port_count, conventions)
+            plotting, point_count, port_count, conventions, feeder)
         total += 1 + length(model["items"]) + length(model["symbol_instances"]) +
             length(model["unsupported_owner_ids"])
         total <= limits.max_semantic_ids || throw(ServiceError("RESOURCE_TOO_LARGE",
@@ -1037,7 +1139,7 @@ function _model_plot_description(session, parameters, revision)
     _required_string(parameters, "plot_view"; maximum_bytes = 1024) == session.view.value &&
         view.space == AIMORAProject.DrawingModelSpace && !haskey(parameters, "sheet_range") ||
         throw(ServiceError("INVALID_REQUEST", "Choose the current model view to plot."))
-    model = _drafting_scene(project, session.view, session.limits; plotting = true, conventions = session.symbol_conventions)
+    model = _drafting_scene(project, session.view, session.limits; plotting = true, feeder = _current_feeder_display(session), conventions = session.symbol_conventions)
     result = Dict{String,Any}("revision" => revision, "view" => session.view.value, "scene" => model)
     if !haskey(parameters, "window")
         result["sizes"] = [Dict("name" => size.name, "width" => size.width, "height" => size.height)
@@ -1097,7 +1199,7 @@ function _describe_drafting_sheets(session::DraftingSession, parameters)
     for position in start:stop
         sheet = AIMORAProject.drawing_record(project.drawings, document.sheets[position])
         scene = _drafting_scene(project, sheet.view, session.limits;
-            plotting = true, point_count = points, port_count = ports, conventions = session.symbol_conventions)
+            plotting = true, point_count = points, port_count = ports, feeder = _current_feeder_display(session), conventions = session.symbol_conventions)
         page = Dict{String,Any}("position" => position, "view" => sheet.view.value,
             "name" => sheet.name, "scene" => scene)
         remaining -= ncodeunits(JSON3.write(page)) + 1
@@ -1129,7 +1231,7 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
         "edit_operations" => ["draw.line", "draw.polyline", "draw.rectangle", "draw.text", "cross_reference.update", "cross_reference.detach", "draw.circle", "draw.arc", "draw.ellipse", "draw.dimension", "draw.radius_dimension", "draw.diameter_dimension", "draw.angle_dimension", "draw.leader", "draw.hatch", "draw.table", "modify.move", "modify.copy", "modify.scale", "modify.rotate", "modify.erase", "modify.mirror_horizontal", "modify.mirror_vertical", "modify.rotate_quarter", "modify.align_anchor_x", "modify.align_anchor_y", "modify.distribute_anchor_x", "modify.distribute_anchor_y", "modify.text", "modify.explode_paths", "modify.join_lines", "layer.create", "layer.update", "layer.delete", "modify.layer", "modify.appearance", "modify.break_at_point", "modify.trim", "modify.reverse_path", "edit.undo", "edit.redo"],
         "can_undo" => !isempty(session.history.undo),
         "can_redo" => !isempty(session.history.redo),
-        "drawing_scene" => _drafting_scene(project, view_id, session.limits; conventions = session.symbol_conventions),
+        "drawing_scene" => _drafting_scene(project, view_id, session.limits; feeder = _current_feeder_display(session), conventions = session.symbol_conventions),
     )
     append!(description["edit_operations"], ["clipboard.copy", "clipboard.cut", "clipboard.paste"])
     append!(description["edit_operations"], ["block.create", "block.insert", "block.explode"])
@@ -1143,13 +1245,15 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
     push!(description["edit_operations"], "view.switch")
+    session.inline_updates && _is_balanced_feeder(project) &&
+        push!(description["edit_operations"], "study.edit_demand")
     session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create"])
     if session.inline_updates && AIMORAProject.drawing_record(project.drawings, session.layer).visible &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
-        push!(description["edit_operations"], "conductor.connect")
+        append!(description["edit_operations"], ["conductor.connect", "busbar.convert", "busbar.add_taps"])
     end
     append!(description["edit_operations"], sort!(collect(keys(_DRAFTING_LAYOUT_MODES))))
-    merge!(description, _drafting_study_description(project))
+    merge!(description, _drafting_study_description(project; writable = session.inline_updates))
     description["equipment"] = _drafting_equipment_rows(project, view_id)
     return _bounded_drafting_response(session, description)
 end
@@ -1404,11 +1508,37 @@ function _drafting_direct_conductor_plan(session::DraftingSession, action, selec
         common_contacts = contacts)
 end
 
+function _drafting_board_plan(session::DraftingSession, action, request, selection, points)
+    project = session.revision.project
+    operation = request["operation"]
+    session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
+        "Board editing requires an editable model."))
+    if operation == "busbar.convert"
+        length(selection) == 2 && isempty(points) || throw(ServiceError("INVALID_REQUEST",
+            "Select the board line and one registered lead ending on it."))
+        return AIMORAProject.plan_bus_section_conversion(project, action, session.view, selection...)
+    end
+    length(selection) == 1 || throw(ServiceError("INVALID_REQUEST", "Select one converted board."))
+    attributes = request["attributes"]
+    replace_unused = get(attributes, "replace_unused", false)
+    replace_unused isa Bool || throw(ServiceError("INVALID_REQUEST", "Specify whether to replace unused taps."))
+    if any(key -> haskey(attributes,key), ("first_x","count","spacing"))
+        count = get(attributes,"count",nothing)
+        isempty(points) && count isa Integer && !(count isa Bool) && 1 <= count <= 64 ||
+            throw(ServiceError("INVALID_REQUEST", "Enter a tap count between 1 and 64 without separate points."))
+        coordinate(key) = AIMORAProject.parse_exact_decimal(_required_string(attributes, key; maximum_bytes=64))
+        return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection),
+            coordinate("first_x"), Int(count), coordinate("spacing"); replace_unused)
+    end
+    return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection), points; replace_unused)
+end
+
 function _drafting_plan(session::DraftingSession, request)
     project = session.revision.project
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
     operation = request["operation"]
     points = _drafting_points(request)
+    operation == "study.edit_demand" && return _feeder_demand_edit(session,action,request)
     if operation == "equipment.place"
         AIMORAProject.drawing_record(project.drawings, session.layer).visible ||
             throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Show the default drawing layer before placement."))
@@ -1426,6 +1556,8 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
+    operation in ("busbar.convert", "busbar.add_taps") &&
+        return _drafting_board_plan(session, action, request, selection, points)
     if operation in ("sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create")
         session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
             "Sheet editing requires a compact project."))
@@ -1539,6 +1671,8 @@ function _drafting_plan(session::DraftingSession, request)
             length(projections) == 1 || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
                 "Choose one explicit projection; this asset has multiple representations in the active view."))
             projection = only(projections)
+            isnothing(projection.bus_section) || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+                "A board tap stays on its section. Add a tap at the new position."))
             if operation == "modify.scale"
                 length(points) == 1 && !isempty(projection.terminal_bindings) ||
                     throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose equipment and a single size pivot."))
@@ -1795,7 +1929,8 @@ function _drafting_plan(session::DraftingSession, request)
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
         entry.kind in (:layout, :sheet) && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
-        entry.kind == :conductor && return AIMORAProject._plan_direct_conductor_replay(project, action, commands)
+        entry.kind in (:conductor, :board) && return AIMORAProject._plan_direct_conductor_replay(
+            project, action, commands; projection_only = entry.kind == :board)
         entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
         if entry.kind == :equipment_model
             replay = [AIMORAProject._semantic_sld_command(action, i, "model_history", c.patch)
@@ -2344,10 +2479,14 @@ function _commit_drafting!(session::DraftingSession, request)
             :sheet
         elseif haskey(_DRAFTING_LAYOUT_MODES, operation)
             :layout
+        elseif operation in ("busbar.convert", "busbar.add_taps")
+            :board
         elseif operation == "conductor.connect"
             :conductor
         elseif operation == "equipment.place" || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
             :equipment
+        elseif operation == "study.edit_demand"
+            :equipment_model
         elseif operation == "inspector.change_rating"
             haskey(request["attributes"], "model_inputs") ? :equipment_model : :rating
         else
@@ -2400,7 +2539,7 @@ function _commit_drafting!(session::DraftingSession, request)
             "can_redo" => request["operation"] == "edit.undo" ? true :
                 request["operation"] == "edit.redo" ? length(session.history.redo) > 1 : false,
         )
-        merge!(result, _drafting_study_description(revision.project))
+        merge!(result, _drafting_study_description(revision.project; writable = session.inline_updates))
         result["equipment"] = _drafting_equipment_rows(revision.project, view_id)
         if operation == "equipment.place"
             result["selected_equipment_id"] = only(c.patch.asset.identity.id.value for c in plan.commands
@@ -2428,7 +2567,7 @@ function _commit_drafting!(session::DraftingSession, request)
                 view_id, current = revision.project)
             view = AIMORAProject.drawing_record(revision.project.drawings, view_id)
             result["edit_operations"] = visible && session.inline_updates && !isnothing(view.semantic_view) ?
-                ["conductor.connect"] : String[]
+                ["conductor.connect", "busbar.convert", "busbar.add_taps"] : String[]
         end
         isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)
         _bounded_drafting_response(session, result)
@@ -2440,6 +2579,7 @@ function _commit_drafting!(session::DraftingSession, request)
             _remember_drafting_edit!(session.history, history_entry)
         end
         session.revision = revision
+        session.feeder_display = nothing
         session.view = view_id
         session.revision_number += 1
         return result

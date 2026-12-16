@@ -565,6 +565,7 @@ struct DrawingProjection
     scale::ExactDecimal
     provenance::ProvenanceSource
     terminal_bindings::CanonicalList{DrawingTerminalBinding}
+    bus_section::Union{Nothing,ProjectId}
 
     function DrawingProjection(
         identity::ObjectIdentity,
@@ -576,6 +577,7 @@ struct DrawingProjection
         scale::ExactDecimal,
         provenance::ProvenanceSource;
         terminal_bindings::AbstractVector{DrawingTerminalBinding} = DrawingTerminalBinding[],
+        bus_section::Union{Nothing,ProjectId} = nothing,
     )
         exact_rational(scale) > ExactRational(0) ||
             _semantic_fail(:invalid_drawing_scale, "drawing projection scale must be positive")
@@ -596,6 +598,7 @@ struct DrawingProjection
             scale,
             provenance,
             CanonicalList{DrawingTerminalBinding}(bindings),
+            bus_section,
         )
     end
 end
@@ -609,7 +612,8 @@ Base.:(==)(left::DrawingProjection, right::DrawingProjection) =
     left.rotation_degrees == right.rotation_degrees &&
     left.scale == right.scale &&
     left.provenance == right.provenance &&
-    left.terminal_bindings == right.terminal_bindings
+    left.terminal_bindings == right.terminal_bindings &&
+    left.bus_section == right.bus_section
 
 """One exact connection route; drafting routes have no semantic connection."""
 struct DrawingRoute
@@ -1133,6 +1137,12 @@ function _replace_drawing_record(
             :drawing_record_type_mismatch,
             "drawing replacement cannot change the record type bound to an ID",
         )
+    if replacement isa DrawingProjection && !isnothing(records[index].bus_section)
+        original = records[index]
+        original.bus_section == replacement.bus_section && original.position == replacement.position &&
+            original.semantic_projection == replacement.semantic_projection ||
+            _semantic_fail(:detached_section_tap, "Edit unused taps through their board section.")
+    end
     records[index] == replacement &&
         _semantic_fail(:no_effect_command, "drawing replacement does not change the record")
     _validate_drawing_locks(
@@ -1456,6 +1466,7 @@ function validate_drawing_workspace(project, workspace::DrawingWorkspace)
         end
     end
     _validate_drawing_block_cycles(blocks, workspace.entities)
+    _validate_bus_sections(project, workspace, graph_projections)
 
     for projection in workspace.projections
         validate_appearance(projection.view, projection.layer, nothing)

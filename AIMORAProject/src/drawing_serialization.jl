@@ -252,6 +252,7 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
             "scale" => _drawing_exact(item.scale),
             "provenance" => _drawing_provenance(item.provenance),
         )
+        isnothing(item.bus_section) || (record["bus_section"] = _drawing_id(item.bus_section))
         if !isempty(item.terminal_bindings)
             record["terminal_bindings"] = [Dict(
                 "terminal" => _drawing_id(binding.terminal),
@@ -532,6 +533,7 @@ function _parse_drawing_workspace(payload)
         keys = ["identity", "view", "semantic_projection", "layer", "position",
             "rotation_degrees", "scale", "provenance"]
         value isa AbstractDict && haskey(value, "terminal_bindings") && push!(keys, "terminal_bindings")
+        value isa AbstractDict && haskey(value, "bus_section") && push!(keys, "bus_section")
         table = _drawing_map(value, keys, "drawing projection")
         bindings = DrawingTerminalBinding[]
         for item in _drawing_array(get(table, "terminal_bindings", Any[]), "terminal bindings")
@@ -547,7 +549,8 @@ function _parse_drawing_workspace(payload)
             ProjectId(_drawing_string(table["layer"], "layer id")),
             _parse_drawing_coordinate(table["position"]), _parse_drawing_exact(table["rotation_degrees"]),
             _parse_drawing_exact(table["scale"]), provenance(table["provenance"]);
-            terminal_bindings = bindings)
+            terminal_bindings = bindings, bus_section = haskey(table,"bus_section") ?
+                ProjectId(_drawing_string(table["bus_section"], "bus section")) : nothing)
     end
     routes = map(_drawing_array(root["routes"], "routes")) do value
         table = _drawing_map(value, ["identity", "view", "layer", "semantic_connection", "points", "style", "provenance"], "drawing route")

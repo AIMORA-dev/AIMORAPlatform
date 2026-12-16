@@ -64,12 +64,16 @@ function _drafting_study_readiness(project)
     end
 end
 
-function _drafting_study_description(project)
+function _drafting_study_description(project; writable = false)
     readiness = _drafting_study_readiness(project)
     result = Dict{String,Any}(
         "can_run_transient" => !isnothing(readiness.input),
         "transient_readiness" => readiness.reason,
     )
+    if _is_balanced_feeder(project)
+        result["balanced_feeder"] = _feeder_description(project)
+        result["can_edit_demand"] = writable
+    end
     if !isnothing(readiness.settings)
         result["transient_settings"] = Dict(
             "timestep_s" => string(readiness.settings.timestep),
@@ -111,6 +115,7 @@ function _run_drafting_study(session::DraftingSession, parameters)
     revision == drafting_revision(session) ||
         throw(ServiceError("REVISION_CONFLICT", "The circuit changed before the study started."))
     project = session.revision.project
+    _is_balanced_feeder(project) && return _run_balanced_feeder(session,parameters,revision)
     readiness = _drafting_study_readiness(project)
     input = readiness.input
     isnothing(input) && throw(ServiceError("STUDY_REJECTED", readiness.reason))

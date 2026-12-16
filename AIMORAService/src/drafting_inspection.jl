@@ -99,7 +99,7 @@ function _drafting_inspection_document(session::DraftingSession, identity)
         end
     end
     model = _transformer_model(asset)
-    options = _fixed_port_models(asset)
+    options = _available_contact_models(_fixed_port_models(asset),_is_balanced_feeder(project))
     for property in asset.common
         isempty(options) || continue
         !isnothing(model) && startswith(string(property.path), "nameplate.") && continue
@@ -245,14 +245,14 @@ function _set_drawing_convention!(session, request, edit)
         throw(ServiceError("RESOURCE_TOO_LARGE", "Too many symbol preferences for this session."))
     views = Set(p.identity.id for p in project.graphs.view_projections if p.semantic_owner.value == owner)
     affected = sort!(unique([d.view.value for d in project.drawings.projections if d.semantic_projection in views]))
-    result = merge(_drafting_study_description(project), Dict{String,Any}(
+    result = merge(_drafting_study_description(project; writable = session.inline_updates), Dict{String,Any}(
         "status" => "accepted", "base_revision" => request["base_revision"],
         "revision" => string(session.revision_number), "issues" => Any[],
         "affected_model_paths" => String[], "affected_view_ids" => affected,
         "invalidated_result_ids" => String[], "drawing_revision" => drafting_revision(session),
         "project_id" => request["project_id"], "modified" => session.revision.resolved_hash != session.saved_resolved_hash,
         "can_undo" => !isempty(session.history.undo), "can_redo" => !isempty(session.history.redo),
-        "drawing_scene" => _drafting_scene(project, session.view, session.limits; conventions = preferences)))
+        "drawing_scene" => _drafting_scene(project, session.view, session.limits; feeder = _current_feeder_display(session), conventions = preferences)))
     _bounded_drafting_response(session, result)
     session.symbol_conventions = preferences
     return result
@@ -313,7 +313,7 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
         if view.semantic_owner.value == asset_id)
     views = sort!(unique([drawing.view.value for drawing in project.drawings.projections
         if drawing.semantic_projection in affected]))
-    return merge(_drafting_study_description(project), Dict{String,Any}(
+    return merge(_drafting_study_description(project; writable = session.inline_updates), Dict{String,Any}(
         "status" => "accepted", "base_revision" => revision,
         "revision" => string(session.revision_number), "issues" => updated["issues"],
         "affected_model_paths" => [asset_id], "affected_view_ids" => views,

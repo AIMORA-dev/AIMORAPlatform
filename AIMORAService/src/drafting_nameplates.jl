@@ -10,6 +10,13 @@ function _placement_models(entry, ac)
     return sort!(options; by = m -> (!get(m,"default",m["id"] == _TWO_WINDING), m["id"]))
 end
 
+# Training drawings may carry fixed OPEN captions. Only the balanced
+# feeder authoring path can bind the closed ideal link.
+function _available_contact_models(options, balanced)
+    balanced && return options
+    return filter(m -> get(m,"contact_state",nothing) != "closed", options)
+end
+
 const _BUSBAR_FORMS = let
     forms = Dict{AIMORAProject.SemanticTypeId,NamedTuple}()
     for model in values(_EQUIPMENT_MODELS)
@@ -98,7 +105,7 @@ end
 function _check_equipment_ports(project, asset, model)
     p = AIMORAProject
     owner = asset.identity.id
-    ac = model["mode"] == "three-phase AC"
+    ac = model["family"] == "transformer" || model["mode"] == "three-phase AC"
     domain = ac ? p.electrical_ac_domain() : p.electrical_dc_domain()
     carrier = p.CarrierIdentity(domain,p.ProjectId(ac ? "carrier.three_phase" : "carrier.circuit"))
     expected = Dict(p.ProjectId(owner.value * "." * role) => role for role in model["terminals"])

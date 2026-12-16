@@ -181,7 +181,8 @@ function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject, 
     write(buffer, "struct:", string(nameof(type)), '{')
     first = true
     for name in fieldnames(type)
-        # Sheets without optional artwork keep their original drawing signature.
+        # Absent optional drawing attributes preserve signatures of earlier files.
+        value isa DrawingProjection && name == :bus_section && isnothing(value.bus_section) && continue
         value isa DrawingSheet && name in (:frame, :title, :index) && isnothing(getfield(value, name)) && continue
         layer == HashPhysicalModel && name in (:provenance, :access) && continue
         first || write(buffer, ',')

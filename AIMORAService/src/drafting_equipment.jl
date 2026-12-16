@@ -120,7 +120,7 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
         "Choose individual equipment with typed terminals."))
     spec = (ac ? _AC_SPECIFICATIONS : _AUTHORING_SPECIFICATIONS)[entry]
     model = nothing
-    options = _placement_models(entry,ac)
+    options = _available_contact_models(_placement_models(entry,ac),_is_balanced_feeder(current))
     if !isempty(options)
         model = get(_EQUIPMENT_MODELS, get(attrs, "model_id", first(options)["id"]), nothing)
         !isnothing(model) && model in options &&
@@ -215,6 +215,7 @@ function _drafting_equipment_library(session::DraftingSession; view_id = session
     view = AIMORAProject.drawing_record(current.drawings, view_id)
     layer = AIMORAProject.drawing_record(current.drawings, session.layer)
     ac = _three_phase_drawing(current, view)
+    balanced = _is_balanced_feeder(current)
     previews = Dict{String,Any}()
     for entry in AIMORACatalogs.native_equipment_library_document(; authoring = true)["entries"]
         id = entry["id"]
@@ -226,19 +227,20 @@ function _drafting_equipment_library(session::DraftingSession; view_id = session
             row["snap_role"] = first(spec.terminals)
         end
         _equipment_preview!(row, entry["symbol_id"])
-        models = _placement_models(id,ac)
+        models = _available_contact_models(_placement_models(id,ac),balanced)
         isempty(models) || (row["models"] = _model_previews(models))
         previews[id] = row
     end
     return previews
 end
 
-function _equipment_preview!(row, symbol_id)
+function _equipment_preview!(row, symbol_id; contact_state = nothing)
     symbol = get(_DRAFTING_SYMBOL_LIBRARY.symbols, symbol_id, nothing)
     if !isnothing(symbol)
-        signature = join((symbol.id, symbol.canonical_hash, symbol.default_state, "detail"), "\0")
+        state = something(contact_state, symbol.default_state)
+        signature = join((symbol.id, symbol.canonical_hash, state, "detail"), "\0")
         key = parse(UInt64, bytes2hex(SHA.sha256(codeunits(signature)))[1:16]; base=16)
-        geometry, _ = _drawing_symbol_geometry(symbol, symbol.default_state, "detail", key)
+        geometry, _ = _drawing_symbol_geometry(symbol, state, "detail", key)
         if haskey(row,"terminals")
             row["geometry_id"] = geometry["geometry_id"]
             row["symbol_id"] = symbol.id
