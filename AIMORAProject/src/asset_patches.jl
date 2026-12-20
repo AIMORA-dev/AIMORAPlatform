@@ -179,6 +179,10 @@ end
 
 function _apply_patch(project::CanonicalProject, patch::SetAssetCommonPropertyPatch)
     asset = canonical_asset(project, patch.owner)
+    if patch.property.path == FieldPath("electrical.length")
+        any(x -> x.path == FieldPath("policy.length_locked") && x.value !== false,asset.common) &&
+            _semantic_fail(:locked_length,"Cable length is locked by the project.")
+    end
     properties = collect(asset.common)
     index = findfirst(property -> property.path == patch.property.path, properties)
     !isnothing(index) && properties[index] == patch.property &&

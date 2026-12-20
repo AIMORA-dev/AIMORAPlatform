@@ -77,6 +77,7 @@ function register_drafting_session!(
                 "equipment_catalog" => AIMORACatalogs.native_equipment_library_document(; authoring = true),
                 "equipment_library" => _drafting_equipment_library(session))),
         save = parameters -> _save_drafting_session!(state, String(project_id), session, registered_path, parameters),
+        preview_calculation = parameters -> _preview_calculation(session,parameters),
         run_study = parameters -> _run_drafting_study(session, parameters),
     )
     register_semantic_edit_provider!(state, project_id, provider)
@@ -111,6 +112,9 @@ const _DRAFTING_EQUIPMENT_SYMBOLS = Dict(
 )
 
 const _DRAFTING_MODEL_SYMBOLS = Dict(
+    AIMORAProject.conductor_asset_type(:grid) => "power.grid_supply",
+    AIMORAProject.conductor_asset_type(:overhead) => "network.overhead_line",
+    AIMORAProject.conductor_asset_type(:leg) => "load.static",
     AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.source) => "power.step_voltage_source",
     AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.branch) => "passive.series_rl_branch",
     AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.capacitor) => "passive.shunt_capacitor",
@@ -811,6 +815,8 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         asset = isnothing(label.bound_owner) ? nothing : get(semantic_assets, label.bound_owner, nothing)
         text = if !isnothing(feeder) && label.bound_field == "operating_point"
             feeder.scenario * "   /   Rev " * first(chopprefix(feeder.revision,"sha256:"),12)
+        elseif !isnothing(feeder) && !isnothing(label.bound_owner) && label.bound_field == "conductor_result"
+            get(feeder.captions,label.bound_owner.value,label.text)
         elseif !isnothing(asset) && label.bound_field in ("designator", "continuation")
             AIMORAProject._circuit_device_name(project, asset)
         elseif !isnothing(asset) && label.bound_field == "nameplate"
@@ -824,6 +830,9 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             label.text
         end
         add_item(label, "text", [label.anchor]; text)
+        if !plotting && !isnothing(feeder) && label.bound_field in ("operating_point","conductor_result")
+            items[end]["unstudied_text"] = label.text
+        end
     end
     balanced = _is_balanced_feeder(project)
     # Suppress repeated disclaimers only when the board's visible legend already prints
@@ -977,6 +986,13 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             elseif symbol.id == "load.static" && mod(rotation.numerator, 360) == 180
                 offset = (-18, 19 * scale)
                 caption = replace(caption, " · " => "\n")
+            end
+            if balanced && symbol.id == "network.cable"
+                states = [x.value for x in asset.common if string(x.path) == "flow.closed"]
+                if !isempty(states)
+                    caption *= length(states) != 1 || !(only(states) isa Bool) ?
+                        " · STATE UNKNOWN" : only(states) ? " · CLOSED" : " · OPEN"
+                end
             end
             if !isnothing(feeder) && haskey(feeder.captions,owner_id.value)
                 caption *= "\n" * get(local_ends,owner_id.value,feeder.captions[owner_id.value])
@@ -1245,8 +1261,9 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
     push!(description["edit_operations"], "view.switch")
-    session.inline_updates && _is_balanced_feeder(project) &&
+    session.inline_updates && (_is_balanced_feeder(project) || _is_conductor_feeder(project)) &&
         push!(description["edit_operations"], "study.edit_demand")
+    session.inline_updates && !isempty(_switchable_links(project)) && push!(description["edit_operations"],"study.switch_link")
     session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create"])
     if session.inline_updates && AIMORAProject.drawing_record(project.drawings, session.layer).visible &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
@@ -1538,6 +1555,9 @@ function _drafting_plan(session::DraftingSession, request)
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
     operation = request["operation"]
     points = _drafting_points(request)
+    operation == "calculator.record_series" && return _record_transformer(session,action,request)
+    operation == "calculator.apply_length" && return _apply_length_preview(session,action,request)
+    operation == "study.switch_link" && return _switch_link(session,action,request)
     operation == "study.edit_demand" && return _feeder_demand_edit(session,action,request)
     if operation == "equipment.place"
         AIMORAProject.drawing_record(project.drawings, session.layer).visible ||
@@ -1938,6 +1958,7 @@ function _drafting_plan(session::DraftingSession, request)
             return AIMORAProject._semantic_sld_plan(project, replay; physical_topology_changed =
                 any(c -> c.patch isa Union{AIMORAProject.AddGraphElementPatch,AIMORAProject.RemoveGraphElementPatch}, replay))
         end
+        entry.kind == :calculation && return AIMORAProject._series_replay(project,action,commands)
         entry.kind == :rating && return AIMORAProject._plan_engineering_field_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
@@ -2485,7 +2506,9 @@ function _commit_drafting!(session::DraftingSession, request)
             :conductor
         elseif operation == "equipment.place" || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
             :equipment
-        elseif operation == "study.edit_demand"
+        elseif operation in ("calculator.apply_length","calculator.record_series")
+            :calculation
+        elseif operation in ("study.edit_demand","study.switch_link")
             :equipment_model
         elseif operation == "inspector.change_rating"
             haskey(request["attributes"], "model_inputs") ? :equipment_model : :rating

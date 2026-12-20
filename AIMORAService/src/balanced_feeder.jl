@@ -36,7 +36,7 @@ function _feeder_model(project,asset)
 end
 
 """Read one balanced operating point from physical graph connections and versioned equipment."""
-function _balanced_case(project,scenario,revision)
+function _balanced_case(project,scenario,revision; refreshing=nothing)
     p, flow = AIMORAProject,AIMORA.PowerFlowStudy
     scenario in ("Base","Peak") || _feeder_error("Choose Base or Peak.")
     reference = p.balanced_feeder_units()
@@ -84,7 +84,7 @@ function _balanced_case(project,scenario,revision)
             push!(used,port)
             return get(() -> _feeder_error("Connect $port before running."),connected,port)
         end
-        type == "load.static" || isempty(asset.realizations) ||
+        type in ("load.static","cable.length","transformer.two_winding_tests") || isempty(asset.realizations) ||
             _feeder_error("Unsupported study realization on $id.")
         if type == "supply.nominal_grid"
             isempty(grids) || _feeder_error("This feeder requires one fixed slack supply.")
@@ -112,9 +112,26 @@ function _balanced_case(project,scenario,revision)
                 _feeder_error("Check $id cable and bus line voltage.")
             require("flow.model") == "series_only" && _feeder_integer(require("flow.circuits"),1) ||
                 _feeder_error("Declare a single series-only circuit for $id.")
+            # A fixed-R circuit declares switching independently of its resistance basis.
+            closed = if haskey(props,"flow.resistance_basis") || haskey(props,"flow.closed")
+                state = require("flow.closed")
+                state isa Bool || _feeder_error("Declare the cable state as open or closed on $id.")
+                state
+            else
+                # Original industrial series links have no switching element on the cable.
+                true
+            end
+            temperature = if haskey(props,"flow.resistance_basis")
+                require("flow.resistance_basis") == "fixed_unknown_temperature" &&
+                    !haskey(props,"flow.temperature") ||
+                    _feeder_error("Choose a supplied fixed resistance or a known operating temperature for $id.")
+                nothing
+            else
+                number("flow.temperature","Cel")
+            end
             push!(branches,flow.Cable(id,a,b,number("electrical.length","m") / 1000,
                 number("flow.resistance","ohm/km"),number("flow.reactance","ohm/km"),
-                number("flow.temperature","Cel"),1,number("flow.ampacity","A"),true,:series_only))
+                temperature,1,number("flow.ampacity","A"),closed,:series_only))
         elseif type == "transformer.two_winding_tests"
             any(k -> startswith(k,"nameplate.tap_") || occursin(r"^nameplate\.(primary|secondary)\.(tap_|ground)",k),
                 keys(props)) && _feeder_error("Resolve tap or grounding data on $id. Only a fixed nominal Yy0 link is supported.")
@@ -157,7 +174,17 @@ function _balanced_case(project,scenario,revision)
                 _feeder_error("Check $(asset.identity.id.value) $path against the grid.")
         end
     end
-    return flow.BalancedCase(revision * "/" * scenario,frequency,base,:ABC,buses,grids,loads,branches)
+    case = flow.BalancedCase(revision * "/" * scenario,frequency,base,:ABC,buses,grids,loads,branches)
+    for branch in branches
+        branch isa flow.Breaker && continue
+        owner = p.ProjectId(branch.id)
+        record = p._series_record(p.canonical_asset(project,owner))
+        isnothing(record) && continue
+        refreshing == branch.id && continue
+        _series_current(project,case,owner,record) ||
+            _feeder_error("Recalculate $(branch.id) after changing its series inputs.")
+    end
+    return case
 end
 
 function _is_balanced_feeder(project)
@@ -189,15 +216,63 @@ function _feeder_description(project)
     return result
 end
 
+function _switchable_links(project)
+    links = Dict{String,Bool}()
+    for a in project.asset_library.assets
+        state = [x.value for x in a.common if string(x.path)=="flow.closed"]
+        length(state)==1 && only(state) isa Bool || continue
+        any(x->string(x.path)=="model.id" && x.value=="cable.length",a.common) || continue
+        links[a.identity.id.value] = only(state)
+    end
+    return links
+end
+
+function _switch_link(session,action,request)
+    p = AIMORAProject
+    session.inline_updates && length(request["semantic_ids"])==1 && isempty(request["points"]) ||
+        _feeder_error("Select one writable cable with a declared switching state.")
+    attrs = request["attributes"]
+    Set(keys(attrs))==Set(["closed"]) && attrs["closed"] isa Bool ||
+        _feeder_error("Specify the cable state as open or closed.")
+    project = session.revision.project
+    id = only(request["semantic_ids"])
+    owner = p.ProjectId(id)
+    current = get(_switchable_links(project),id,nothing)
+    isnothing(current) && _feeder_error("Select a cable with an explicit contact state.")
+    _balanced_case(project,"Base",drafting_revision(session);refreshing=id)
+    current==attrs["closed"] && return nothing
+    commands = p.ProjectCommand[]
+    record = p._series_record(p.canonical_asset(project,owner))
+    if !isnothing(record)
+        push!(commands,p._semantic_sld_command(action,1,"invalidate",p.RemoveStudyRealizationPatch(owner,record.id)))
+    end
+    property = p.AssetProperty(p.FieldPath("flow.closed"),attrs["closed"],_AUTHORING_PROVENANCE)
+    push!(commands,p._semantic_sld_command(action,length(commands)+1,"switch",p.SetAssetCommonPropertyPatch(owner,property)))
+    return p._semantic_sld_plan(project,commands;physical_topology_changed=false)
+end
+
 function _feeder_demand_edit(session,action,request)
     p = AIMORAProject
     session.inline_updates && length(request["semantic_ids"]) == 1 && isempty(request["points"]) ||
         _feeder_error("Select one editable feeder load.")
     attrs = request["attributes"]
-    Set(keys(attrs)) == Set(("scenario","p_kw","q_kvar")) ||
-        _feeder_error("Supply one scenario with both kW and kvar.")
     text(key) = _required_string(attrs,key;maximum_bytes=64)
     owner = p.ProjectId(only(request["semantic_ids"]))
+    if _is_conductor_feeder(session.revision.project)
+        connection = if Set(keys(attrs)) == Set(("scenario","p_w","q_var","phase","return_conductor"))
+            _validated_conductors(session.revision.project,text("scenario"),drafting_revision(session))
+            (String(text("phase")),String(text("return_conductor")))
+        elseif Set(keys(attrs)) == Set(("scenario","p_w","q_var"))
+            nothing
+        else
+            _feeder_error("Supply one leg demand in W and var and both conductors when reconnecting.")
+        end
+        return p.plan_conductor_demand(session.revision.project,action,owner,text("scenario"),
+            p.parse_exact_decimal(text("p_w")),p.parse_exact_decimal(text("q_var")),_AUTHORING_PROVENANCE;
+            connection)
+    end
+    Set(keys(attrs)) == Set(("scenario","p_kw","q_kvar")) ||
+        _feeder_error("Supply one scenario with both kW and kvar.")
     return p.plan_balanced_demand(session.revision.project,action,owner,text("scenario"),
         p.parse_exact_decimal(text("p_kw")),p.parse_exact_decimal(text("q_kvar")),_AUTHORING_PROVENANCE)
 end
@@ -242,7 +317,14 @@ function _feeder_result(case,result)
         b.voltage_kv > 0 && isfinite(b.angle_deg),result.buses) ||
         _feeder_error("Check the supply island and bus voltages.")
     rows(records) = [Dict(string(k)=>getfield(r,k) for k in fieldnames(typeof(r))) for r in records]
-    return Dict{String,Any}("signature"=>result.signature,"status"=>"converged",
+    ratings = Dict{String,Any}()
+    for branch in case.branches
+        row = only(x for x in result.branches if x.id==branch.id)
+        rating = branch isa flow.Transformer ? string(branch.rating_mva," MVA") :
+            branch isa flow.Cable ? string(branch.ampacity_a," A") : string(branch.rating_a," A")
+        ratings[branch.id] = Dict("rating"=>rating,"status"=>row.loading_percent>100 ? "Overload" : "Within rating")
+    end
+    return Dict{String,Any}("ratings"=>ratings,"signature"=>result.signature,"status"=>"converged",
         "iterations"=>result.iterations,"mismatch_pu"=>result.mismatch_pu,
         "buses"=>rows(result.buses),"branches"=>rows(result.branches),"terminals"=>rows(result.terminals))
 end
@@ -258,12 +340,14 @@ function _run_balanced_feeder(session,parameters,revision)
     point = Base.invokelatest(AIMORA.PowerFlowStudy.run_power_flow,case)
     revision == drafting_revision(session) ||
         throw(ServiceError("REVISION_CONFLICT","The feeder changed during the study."))
-    response = _feeder_result(case,point)
+    current = _balanced_case(session.revision.project,scenario,drafting_revision(session))
+    response = _feeder_result(current,point)
+    response["cable_phasors"] = _cable_phasors(current,point)
     response["terminal_owners"] = Dict(port.identity.id.value=>port.owner.value
         for port in session.revision.project.graphs.ports)
     response["scenario"] = scenario
     response["revision"] = revision
-    presentation = _feeder_display(case,point,scenario,revision)
+    presentation = _feeder_display(current,point,scenario,revision)
     response["drawing_scene"] = _drafting_scene(session.revision.project,session.view,session.limits;
         feeder=presentation,conventions=session.symbol_conventions)
     _bounded_drafting_response(session,response)
@@ -291,6 +375,7 @@ function _feeder_display(case,point,scenario,revision)
     receiving = Dict{String,Tuple{String,String}}()
     for branch in point.branches
         summary = "\n$(fmt(branch.loading_percent))%   Loss $(fmt(branch.p_loss_kw)) kW"
+        branch.loading_percent > 100 && (summary *= "  OVERLOAD")
         captions[branch.id] = "From  " * operating(branch.from_port) * summary
         receiving[branch.to_port] = (branch.id,"To  " * operating(branch.to_port) * summary)
     end

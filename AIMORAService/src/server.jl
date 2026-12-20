@@ -388,7 +388,20 @@ function _dispatch_application_request!(
     elseif method == "inspector.redo"
         return ServiceReply(result = Base.inferencebarrier(_history_inspection)(state, parameters, :redo))
     elseif method == "semantic.commit"
-        return ServiceReply(result = Base.inferencebarrier(_commit_semantic_edit)(state, parameters))
+        return ServiceReply(result = _calculation_errors() do
+            Base.inferencebarrier(_commit_semantic_edit)(state, parameters)
+        end)
+    elseif method == "calculator.cable_draft"
+        return ServiceReply(result = _calculation_errors() do
+            Base.inferencebarrier(_draft_cable_preview)(parameters)
+        end)
+    elseif method == "calculator.preview"
+        _, provider = _semantic_edit_provider(state,parameters)
+        isnothing(provider.preview_calculation) &&
+            throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE","Open a supported equipment drawing."))
+        return ServiceReply(result = _calculation_errors() do
+            Base.inferencebarrier(provider.preview_calculation)(parameters)
+        end)
     elseif method == "study.run"
         _, provider = _semantic_edit_provider(state, parameters)
         isnothing(provider.run_study) &&

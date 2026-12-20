@@ -7,8 +7,11 @@ const _BALANCED_CASES = ("Base", "Peak")
 const _PQ_MODEL = SemanticTypeId(NamespaceId("aimora"), ProjectId("study.balanced_pq"), v"1.0.0")
 const _PQ_FIELDS = (("demand.active", "kW"), ("demand.reactive", "kvar"))
 
-function balanced_feeder_units(registry::UnitRegistry = si_unit_registry())
+function balanced_feeder_units(registry::UnitRegistry = si_unit_registry(); calculations=false)
     power = lookup_unit(si_unit_registry(),UnitId("W")).dimension
+    if calculations
+        registry = register_unit(registry,UnitDefinition(UnitId("H"),_dimension(2,1,-2,-2,0),ExactRational(1)))
+    end
     for (_, unit) in _PQ_FIELDS
         registry = register_unit(registry, UnitDefinition(UnitId(unit),power,ExactRational(1000)))
     end
@@ -87,4 +90,90 @@ function plan_balanced_demand(project::CanonicalProject, action::ProjectId, owne
         r.qualification,inputs,DerivedAssetProperty[],ValidityLimit[],source)
     command = _semantic_sld_command(action, 1, "demand", ReplaceStudyRealizationPatch(owner, replacement))
     return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
+end
+
+const _SERIES_MODEL = SemanticTypeId(NamespaceId("aimora"),ProjectId("study.series_parameters"),v"1.0.0")
+_series_id(owner) = ProjectId(owner.value * ".series")
+function _series_record(asset)
+    isempty(asset.realizations) && return nothing
+    length(asset.realizations) == 1 || _semantic_fail(:unsupported_realization,"Expected one series record.")
+    r = only(asset.realizations)
+    r.id == _series_id(asset.identity.id) && r.model == _SERIES_MODEL ||
+        _semantic_fail(:unsupported_realization,"Resolve the other study realization first.")
+    return r
+end
+
+# The named digest map preserves exact values and provenance independently of display names.
+function _series_record(project,owner,grid,receipt,version)
+    asset = canonical_asset(project,owner)
+    source = asset.provenance
+    fields = AssetProperty[]
+    derived = DerivedAssetProperty[]
+    add(path,value,origin=source) = push!(fields,AssetProperty(FieldPath(path),value,origin))
+    add("receipt.revision",receipt.revision)
+    add("receipt.method",receipt.method)
+    add("receipt.version",version)
+    add("receipt.signature",receipt.signature)
+    hashes = ContentDigest[]
+    function bind(key,value,origin)
+        digest = _semantic_digest("series/1/" * key,_semantic_signature(project,value,HashResolvedProject))
+        add("input." * key,string(digest),origin)
+        push!(hashes,digest)
+    end
+    for (role,a) in (("branch",asset),("supply",canonical_asset(project,grid)))
+        for prop in a.common
+            path = string(prop.path)
+            role == "supply" && !(path in ("flow.base","nameplate.frequency")) && continue
+            startswith(path,"symbol.") && continue
+            bind(role * "." * path,prop,prop.provenance)
+        end
+    end
+    for end_role in (:from,:to)
+        node_id = ProjectId(getproperty(receipt.values,end_role))
+        node = only(n for n in project.graphs.nodes if n.identity.id == node_id)
+        bind("bus." * string(end_role) * ".nominal_level",node.nominal_level,node.nominal_level.provenance)
+    end
+    for (key,value) in pairs(receipt.values)
+        bind("resolved." * string(key),string(value),source)
+    end
+    decimal(x) = parse_exact_decimal(string(x))
+    for output in receipt.outputs
+        name = string(output.name)
+        add("formula." * name,output.formula)
+        add("dependencies." * name,join(output.dependencies,","))
+        unit = UnitId(string(output.unit))
+        base = output.unit == :pu ? BaseReference(BaseAsset,ProjectReference(ReferenceAsset,
+            output.name == :leakage ? owner : grid)) : nothing
+        v = output.value
+        q = v isa Complex ? ComplexQuantity(decimal(real(v)),decimal(imag(v)),unit,OrientationScalar;base) :
+            ScalarQuantity(decimal(v),unit,OrientationScalar;base)
+        property = AssetProperty(FieldPath("series." * name),PhysicalValue(q,source),source)
+        push!(derived,DerivedAssetProperty(property,_SERIES_MODEL,hashes))
+    end
+    return StudyRealization(_series_id(owner),_SERIES_MODEL,StaticPhasor,AverageValue,
+        ModelExecutable,ModelPrototypeEvidence,fields,derived,ValidityLimit[],source)
+end
+
+function _series_replay(project,action,commands)
+    1 <= length(commands) <= 2 || _semantic_fail(:invalid_history,"Invalid calculation history.")
+    owner = first(commands).patch.owner
+    replay = ProjectCommand[]
+    records = 0
+    for cmd in commands
+        patch = cmd.patch
+        patch.owner == owner || _semantic_fail(:invalid_history,"Changed calculation owner.")
+        if patch isa Union{AddStudyRealizationPatch,ReplaceStudyRealizationPatch}
+            patch.realization.model == _SERIES_MODEL && patch.realization.id == _series_id(owner) ||
+                _semantic_fail(:invalid_history,"Changed calculation model.")
+            records += 1
+        elseif patch isa RemoveStudyRealizationPatch
+            patch.realization == _series_id(owner) || _semantic_fail(:invalid_history,"Wrong calculation ID.")
+            records += 1
+        elseif !(patch isa SetAssetCommonPropertyPatch && patch.property.path == FieldPath("electrical.length"))
+            _semantic_fail(:invalid_history,"Unexpected calculation input.")
+        end
+        push!(replay,_semantic_sld_command(action,length(replay)+1,"series_history",patch))
+    end
+    records == 1 || _semantic_fail(:invalid_history,"Expected one calculation record.")
+    return _semantic_sld_plan(project,replay;physical_topology_changed=false)
 end

@@ -105,7 +105,7 @@ _canonical_quantity_signature(project::CanonicalProject, quantity::ScalarQuantit
 
 function _canonical_quantity_signature(project::CanonicalProject, quantity::ComplexQuantity)
     unit = lookup_unit(project.units, quantity.unit)
-    unit.affine == UnitLinear ||
+    unit.affine_kind == UnitLinear ||
         _semantic_fail(:complex_affine_quantity, "complex semantic quantity cannot use an affine unit")
     real = exact_rational(quantity.real) * unit.scale
     imag = exact_rational(quantity.imag) * unit.scale

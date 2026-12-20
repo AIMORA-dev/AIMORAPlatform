@@ -16,6 +16,8 @@ const CAPABILITIES = String[
     "inspector.transaction",
     "semantic.transaction",
     "study.transient",
+    "calculator.branch",
+    "calculator.cable_draft",
     "artifact.reference",
     "result.binary-window",
     "request.cancel",
