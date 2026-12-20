@@ -7,13 +7,13 @@
 # compiler flag changes.
 
 using FileWatching.Pidfile: mkpidlock
-using Pkg
 using SHA
 using TOML
 using UUIDs
 
 const SERVICE_PKG_NAME = "AIMORAService"
 const SERVICE_PKG_UUID = UUID("54bbdfc6-6134-4d5a-90dd-4d1a26642ec2")
+const PKG_STDLIB_UUID = UUID("44cfe95a-1eb2-52ea-b672-e2afdf69b78f")
 const PROVISION_SCHEMA_VERSION = "aimora-service-provision-v1"
 
 function _usage()
@@ -237,7 +237,8 @@ function main(args::Vector{String} = copy(ARGS))
             ENV["JULIA_NUM_PRECOMPILE_TASKS"] = string(bounded_tasks)
         end
         try
-            Pkg.precompile(; strict = true, io = stderr)
+            pkg_mod = Base.require(Base.PkgId(PKG_STDLIB_UUID, "Pkg"))
+            Base.invokelatest(pkg_mod.precompile; strict = true, io = stderr)
             Base.require(Base.PkgId(SERVICE_PKG_UUID, SERVICE_PKG_NAME))
             _write_stamp_atomically(stamp_file, fingerprint)
         catch err
