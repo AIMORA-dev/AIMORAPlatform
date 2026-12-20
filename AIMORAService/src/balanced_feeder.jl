@@ -210,6 +210,9 @@ function _feeder_result(case,result)
         result.signature == flow.signature(case) || _feeder_error("Operating point does not match the selected inputs.")
     result.status === :converged || _feeder_error(string(result.status) * " · " *
         _feeder_reasons(result.diagnostics))
+    isdefined(flow,:current_result) && applicable(flow.current_result,case,result) &&
+        flow.current_result(case,result) ||
+        _feeder_error("Cannot verify the operating point. Check Engine compatibility and rerun the study.")
     !isnothing(result.mismatch_pu) && isfinite(result.mismatch_pu) ||
         _feeder_error("Missing or nonfinite power mismatch.")
     function verify_ids(rows,expected)
@@ -245,6 +248,8 @@ function _feeder_result(case,result)
 end
 
 function _run_balanced_feeder(session,parameters,revision)
+    all(key -> key in ("project_id","base_revision","scenario"),keys(parameters)) ||
+        _feeder_error("This feeder supports balanced radial power flow only. Supply the project, revision and scenario without extra study options.")
     scenario = _required_string(parameters,"scenario";maximum_bytes=16)
     case = _balanced_case(session.revision.project,scenario,revision)
     issues = AIMORA.PowerFlowStudy.validate_case(case)
