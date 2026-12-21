@@ -150,7 +150,10 @@ end
         saved_route = only(saved_project.drawings.routes)
         @test saved_route.identity == route.identity
         @test saved_route.semantic_connection == route.semantic_connection
-        @test collect(saved_route.points) == [coordinate(35, 20), coordinate(35, 90), collect(route.points)[2:end]...]
+        # Approaching through (35, 90) would retrace the authored horizontal segment.
+        authored_tail = collect(route.points)[2:end]
+        @test saved_route.automatic_elbow
+        @test collect(saved_route.points) == [coordinate(35, 20), coordinate(25, 20), authored_tail...]
         fresh_state = ServiceState(ServiceConfiguration(endpoint = joinpath(root, "fresh.sock"),
             session_token = repeat("b", 64), allowed_roots = [root]))
         fresh = dispatch_request!(fresh_state, "open", "project.open",
@@ -169,6 +172,11 @@ end
         external_revision = open_project(path)
         @test external_revision.value !== nothing
         isnothing(external_revision.value) && error("External saved project failed reopen")
+        external_route = only(external_revision.value.project.drawings.routes)
+        @test external_route.identity == route.identity
+        @test external_route.semantic_connection == route.semantic_connection
+        @test external_route.automatic_elbow
+        @test collect(external_route.points) == [coordinate(40, 20), coordinate(25, 20), authored_tail...]
         external_hash = project_resolved_hash(external_revision.value.project)
         drawing_section = joinpath(directory, "views", "drawings.yaml")
         section_before_rejected_publication = read(drawing_section)

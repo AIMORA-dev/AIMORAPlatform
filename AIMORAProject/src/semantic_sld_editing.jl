@@ -520,22 +520,51 @@ plan_projection_edit(
     replacement::DrawingProjection,
 ) = _plan_drawing_replacement(project, action, "projection", replacement)
 
+# Only the approach changes. Adjacent segments can meet at their shared
+# vertex, but no new segment may retrace or touch the rest of the same route.
+function _clear_terminal_approach(points, automatic_elbow)
+    for i in 1:(automatic_elbow ? 2 : 1)
+        a, b = points[i], points[i + 1]
+        for j in (i + 1):(length(points) - 1)
+            c, d = points[j], points[j + 1]
+            if j == i + 1
+                (_drafting_point_on_segment(d, a, b) ||
+                    _drafting_point_on_segment(a, c, d)) && return false
+            elseif _drafting_segments_contact(a, b, c, d)
+                return false
+            end
+        end
+    end
+    return true
+end
+
 function _route_with_moved_terminal(route::DrawingRoute, terminal::DrawingCoordinate)
     points = collect(route.points)
     previous = points[1]
+    # Rebuild only the approach created by the previous move. A grip edit
+    # creates an authored route, even when it resembles an automatic elbow.
+    lead = points[2]
+    route.automatic_elbow && deleteat!(points, 2)
     next = points[2]
     terminal == next && _semantic_fail(:degenerate_conductor_route,
         "Moving the terminal would collapse its route into the adjacent point.")
-    if terminal.x != next.x && terminal.y != next.y
-        if previous.x == next.x
-            insert!(points, 2, DrawingCoordinate(terminal.x, next.y))
-        elseif previous.y == next.y
-            insert!(points, 2, DrawingCoordinate(next.x, terminal.y))
+    vertical = previous.x == lead.x
+    automatic_elbow = (vertical || previous.y == lead.y) &&
+        terminal.x != next.x && terminal.y != next.y
+    points[1] = terminal
+    if automatic_elbow
+        vertical_first = DrawingCoordinate(terminal.x, next.y)
+        horizontal_first = DrawingCoordinate(next.x, terminal.y)
+        insert!(points, 2, vertical ? vertical_first : horizontal_first)
+        if !_clear_terminal_approach(points, true)
+            points[2] = vertical ? horizontal_first : vertical_first
         end
     end
-    points[1] = terminal
+    _clear_terminal_approach(points, automatic_elbow) ||
+        _semantic_fail(:conductor_route_self_contact,
+            "Moving this terminal would cross or retrace its own lead. Choose another position or move the route bends first.")
     return DrawingRoute(route.identity, route.view, route.layer, points, route.provenance;
-        semantic_connection = route.semantic_connection, style = route.style)
+        semantic_connection = route.semantic_connection, style = route.style, automatic_elbow)
 end
 
 function _projection_terminal_connections(project::CanonicalProject, projection::DrawingProjection)
