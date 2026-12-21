@@ -424,6 +424,57 @@ end
         @test new_tap.position.x == parse_exact_decimal("260.125")
         @test all(p.identity.id.value == target || p in final.drawings.projections
             for p in after.drawings.projections)
+
+        confirmed = Dict("confirmed"=>true)
+        function reject_removal(ids; attrs=confirmed, revision=stage["revision"], points=[])
+            before = send("project.describe",Dict("project_id"=>pid))
+            @test_throws ServiceError send("semantic.commit",Dict("project_id"=>pid,
+                "base_revision"=>revision,"transaction_id"=>string(gensym(:remove)),
+                "operation"=>"busbar.remove_tap","semantic_ids"=>ids,"points"=>points,"attributes"=>attrs))
+            @test send("project.describe",Dict("project_id"=>pid)) == before
+        end
+        selected = [line,target]
+        @test contacts()[target]["can_remove_tap"]
+        @test !haskey(contacts()[wired],"can_remove_tap")
+        for attrs in (Dict(), Dict("confirmed"=>false), Dict("confirmed"=>1),
+                Dict("confirmed"=>"true"), merge(confirmed,Dict("extend_board"=>true)))
+            reject_removal(selected; attrs)
+        end
+        for ids in ([line], [line,wired], [line,lead], [line,target,wired], [target,line])
+            reject_removal(ids)
+        end
+        reject_removal(selected;points=[[280,223]])
+        prior = stage["revision"]
+        edit("draw.line",String[],[[250,223],[270,223]])
+        reject_removal(selected)
+        @test edit("edit.undo")["drawing_scene"] == moved
+        reject_removal(selected;revision=prior)
+        @test edit("busbar.remove_tap",selected;attrs=confirmed)["invalidations"] == ["views"]
+        removed = scene()
+        @test board() == board(moved)
+        @test contacts() == filter(kv -> first(kv) != target, contacts(moved))
+        reject_removal(selected)
+        @test edit("edit.undo")["drawing_scene"] == moved
+        @test edit("edit.redo")["drawing_scene"] == removed
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == removed
+        remaining = open_project(path).value.project
+        @test remaining.graphs.nodes == final.graphs.nodes
+        @test remaining.graphs.ports == final.graphs.ports
+        @test remaining.graphs.physical_connections == final.graphs.physical_connections
+        @test collect(remaining.graphs.view_projections) == [v for v in final.graphs.view_projections
+            if v.identity.id != new_tap.semantic_projection]
+        @test collect(remaining.drawings.projections) == [p for p in final.drawings.projections
+            if p.identity.id != new_tap.identity.id]
+        @test remaining.drawings.routes == final.drawings.routes
+        @test remaining.drawings.labels == final.drawings.labels
+        @test remaining.drawings.entities == final.drawings.entities
+        @test remaining.asset_library == final.asset_library
     end
 end
 end

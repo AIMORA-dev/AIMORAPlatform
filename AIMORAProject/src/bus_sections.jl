@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-export plan_bus_section_conversion, plan_bus_section_taps, plan_bus_section_tap_move
+export plan_bus_section_conversion, plan_bus_section_taps, plan_bus_section_tap_move, plan_bus_section_tap_removal
 
 # Signed zero is meaningful in stored quantities, but coincides on the drawing.
 function _section_axis(value)
@@ -252,6 +252,18 @@ function _movable_section_tap(tap, endpoints, locks)
         !(tap.identity.id in locks) && !(tap.bus_section in locks)
 end
 
+function _editable_section_tap(project, view_id, line_id, tap_id)
+    _, line = _editable_section(project, view_id, line_id)
+    tap = drawing_record(project.drawings, tap_id)
+    tap isa DrawingProjection && tap.view == view_id && tap.bus_section == line_id ||
+        _semantic_fail(:invalid_section_tap, "Choose an unused tap on this board.")
+    locks = Set(lock.owner for lock in project.drawings.locks)
+    tap_id in locks && _semantic_fail(:locked_section_tap, "Unlock this tap before editing it.")
+    _movable_section_tap(tap, _section_endpoints(project, view_id), locks) ||
+        _semantic_fail(:occupied_section_tap, "A lead ends on this tap. Choose an unused tap.")
+    return line, tap
+end
+
 """Move one named, unoccupied board contact in its original view without changing its node.
 
 Supply terminal_offsets(project, projection) to check bound equipment in the view.
@@ -260,14 +272,7 @@ The destination must lie on the current span and clear all other contacts and st
 function plan_bus_section_tap_move(project::CanonicalProject, action::ProjectId,
     view_id::ProjectId, line_id::ProjectId, tap_id::ProjectId, x::ExactDecimal;
     terminal_offsets = nothing)
-    _, line = _editable_section(project, view_id, line_id)
-    tap = drawing_record(project.drawings, tap_id)
-    tap isa DrawingProjection && tap.view == view_id && tap.bus_section == line_id ||
-        _semantic_fail(:invalid_section_tap, "Choose an unused tap on this board.")
-    locks = Set(lock.owner for lock in project.drawings.locks)
-    tap_id in locks && _semantic_fail(:locked_section_tap, "Unlock this tap before moving it.")
-    _movable_section_tap(tap, _section_endpoints(project, view_id), locks) ||
-        _semantic_fail(:occupied_section_tap, "A lead ends on this tap. Choose an unused tap.")
+    line, tap = _editable_section_tap(project, view_id, line_id, tap_id)
     start = _section_point(tap.position)
     destination = DrawingCoordinate(x, tap.position.y)
     _section_point(destination) != start ||
@@ -302,4 +307,58 @@ function _section_tap_replay(project, action, commands, terminal_offsets)
         remove.owner, target.position.x; terminal_offsets)
     last(plan.commands).patch.record == target || invalid()
     return plan
+end
+
+"""Remove only the drawing and view projections of one unused board tap.
+
+Keep the board and its AC node. Supply terminal_offsets for bound equipment.
+"""
+function plan_bus_section_tap_removal(project::CanonicalProject, action::ProjectId,
+    view_id::ProjectId, line_id::ProjectId, tap_id::ProjectId; terminal_offsets = nothing)
+    line, tap = _editable_section_tap(project, view_id, line_id, tap_id)
+    projections = project.drawings.projections
+    any(p -> p.bus_section == line_id && p.identity.id != tap_id, projections) ||
+        _semantic_fail(:last_section_tap, "Keep at least one tap on the board.")
+    count(p -> p.semantic_projection == tap.semantic_projection, projections) == 1 ||
+        _semantic_fail(:shared_section_tap, "This contact is shared by another projection.")
+    _section_with_taps(project, line, [tap.position], terminal_offsets;
+        extend_board = false, replace_unused = false, moving = tap_id)
+    commands = [
+        _semantic_sld_command(action, 1, "remove_tap", RemoveDrawingRecordPatch(tap_id)),
+        _semantic_sld_command(action, 2, "remove_contact",
+            RemoveGraphElementPatch(GraphViewProjectionElement, tap.semantic_projection)),
+    ]
+    return _semantic_sld_plan(project, commands; physical_topology_changed = false)
+end
+
+function _section_removal_replay(project, action, forward, backward, undo, terminal_offsets)
+    invalid() = _semantic_fail(:invalid_section_history, "Expected the original board tap and its contact.")
+    length(forward) == length(backward) == 2 || invalid()
+    contact, drawing = first(backward).patch, last(backward).patch
+    contact isa AddGraphElementPatch && contact.element isa ViewProjection &&
+        drawing isa AddDrawingRecordPatch && drawing.record isa DrawingProjection || invalid()
+    tap = drawing.record
+    !isnothing(tap.bus_section) && tap.semantic_projection == contact.element.identity.id || invalid()
+    first(forward).patch == RemoveDrawingRecordPatch(tap.identity.id) &&
+        last(forward).patch == RemoveGraphElementPatch(GraphViewProjectionElement, tap.semantic_projection) || invalid()
+
+    # Check the same removal against the restored immutable snapshot for undo,
+    # or the actual current pair for redo. Never accept arbitrary graph edits.
+    restored = project
+    if undo
+        restored, _ = _apply_patch(restored, contact)
+        restored, _ = _apply_patch(restored, drawing)
+        verified_project(restored)
+    else
+        drawing_record(project.drawings, tap.identity.id) == tap &&
+            contact.element in project.graphs.view_projections || invalid()
+    end
+    plan = plan_bus_section_tap_removal(restored, action, tap.view, tap.bus_section,
+        tap.identity.id; terminal_offsets)
+    undo || return plan
+    commands = [
+        _semantic_sld_command(action, 1, "restore_contact", contact),
+        _semantic_sld_command(action, 2, "restore_tap", drawing),
+    ]
+    return _semantic_sld_plan(project, commands; physical_topology_changed = false)
 end
