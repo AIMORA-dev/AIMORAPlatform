@@ -102,6 +102,14 @@ end
         @test inductive["power_factor"] ≈ 0.6
         @test inductive["reactive_direction"] == "inductive"
         @test length(inductive["formulas"]) == 3
+        schema = send("calculator.load_draft",Dict())["fields"]
+        inputs = [Dict("key"=>x["key"],"unit"=>x["unit"],"value"=>v)
+            for (x,v) in zip(schema,("L35","30","40","0.4"))]
+        draft = send("calculator.load_draft",Dict("inputs"=>inputs))
+        @test [x["real"] for x in draft["outputs"]] ==
+            [inductive[k] for k in ("apparent_kva","nominal_current_a","power_factor")]
+        @test [x["formula"] for x in draft["outputs"]] == inductive["formulas"]
+        @test draft["reactive_direction"] == inductive["reactive_direction"]
         @test preview(reverse(fields("30","40"))) == inductive
         capacitive = preview(fields("30","-40"))
         @test capacitive["reactive_direction"] == "capacitive"

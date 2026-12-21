@@ -118,6 +118,12 @@
       "response": "control"
     },
     {
+      "id": "calculator.load_draft",
+      "cpp_name": "CalculatorLoadDraft",
+      "capability": "calculator.load_draft",
+      "response": "control"
+    },
+    {
       "id": "calculator.preview",
       "cpp_name": "CalculatorPreview",
       "capability": "calculator.branch",

@@ -18,6 +18,7 @@ const CAPABILITIES = String[
     "study.transient",
     "calculator.branch",
     "calculator.cable_draft",
+    "calculator.load_draft",
     "artifact.reference",
     "result.binary-window",
     "request.cancel",

@@ -287,6 +287,34 @@ function _series_sources(project,asset,record)
     return rows
 end
 
+function _nominal_demand(id,revision,source,voltage,active,reactive; load=nothing)
+    calc = AIMORA.PhysicalParameters
+    active.coefficient >= 0 || _feeder_error("Enter nonnegative absorbed kW.")
+    function scalar(value, key)
+        x = tryparse(Float64,string(value))
+        !isnothing(x) && isfinite(x) && (value.coefficient == 0 || !iszero(x)) ||
+            throw(calc.CalculationError(:invalid_input,key,"Demand exceeds the supported range."))
+        return x
+    end
+    # Both signed components are supplied. Never back-solve Q from power factor.
+    return try
+        inputs = [:v => voltage]
+        if !isnothing(load)
+            push!(inputs, :p => calc.Input(load.p_kw,:kW,:imported,source),
+                :q => calc.Input(load.q_kvar,:kvar,:imported,source))
+        end
+        current = calc.ac(id,revision,inputs,())
+        changes = [:p => calc.Input(scalar(active,:p),:kW,:user,source),
+                   :q => calc.Input(scalar(reactive,:q),:kvar,:user,source)]
+        targets = active.coefficient == 0 && reactive.coefficient == 0 ? (:s,:i) : (:s,:i,:pf)
+        current, calc.preview_ac(id,revision,current,changes,targets;
+            current_signature=current.signature)
+    catch err
+        err isa ArgumentError || rethrow()
+        throw(calc.CalculationError(:invalid_input,:demand,sprint(showerror,err)))
+    end
+end
+
 # These are three-phase nameplate-basis quantities, independent of any solved voltage.
 function _load_calculation(session, id, scenario, active, reactive)
     calc = AIMORA.PhysicalParameters
@@ -297,36 +325,16 @@ function _load_calculation(session, id, scenario, active, reactive)
     length(matches) == 1 || _feeder_error("Select a balanced constant-power load.")
     load = only(matches)
     bus = only(b for b in case.buses if b.id == load.bus)
-    active.coefficient >= 0 || _feeder_error("Enter nonnegative absorbed kW.")
-    function scalar(value, key)
-        x = tryparse(Float64,string(value))
-        !isnothing(x) && isfinite(x) && (value.coefficient == 0 || !iszero(x)) ||
-            throw(calc.CalculationError(:invalid_input,key,"Demand exceeds the supported range."))
-        return x
-    end
     source = string(id,".",scenario)
-    # Both signed components are supplied. Never back-solve Q from power factor.
-    baseline, candidate = try
-        inputs = [:p => calc.Input(load.p_kw,:kW,:imported,source),
-                  :q => calc.Input(load.q_kvar,:kvar,:imported,source),
-                  :v => calc.Input(bus.nominal_kv,:kV_LL,:imported,bus.id; locked=true)]
-        current = calc.ac(id,case.revision,inputs,())
-        changes = [:p => calc.Input(scalar(active,:p),:kW,:user,source),
-                   :q => calc.Input(scalar(reactive,:q),:kvar,:user,source)]
-        targets = active.coefficient == 0 && reactive.coefficient == 0 ? (:s,:i) : (:s,:i,:pf)
-        current, calc.preview_ac(id,case.revision,current,changes,targets;
-            current_signature=current.signature)
-    catch err
-        err isa ArgumentError || rethrow()
-        throw(calc.CalculationError(:invalid_input,:demand,sprint(showerror,err)))
-    end
+    voltage = calc.Input(bus.nominal_kv,:kV_LL,:imported,bus.id; locked=true)
+    baseline, candidate = _nominal_demand(id,case.revision,source,voltage,active,reactive;load)
     values = candidate.values
     reviewed = calc.digest((candidate.signature,source,bus.id,string(active),string(reactive)))
     return Dict{String,Any}("asset"=>id,"revision"=>revision,"scenario"=>scenario,
         "baseline"=>baseline.signature,"reviewed"=>reviewed,"bus"=>bus.id,
         "nominal_kv_ll"=>values.v,"apparent_kva"=>values.s,"nominal_current_a"=>values.i,
         "power_factor"=>get(values,:pf,nothing),
-        "reactive_direction"=>iszero(values.q) ? "none" : values.q > 0 ? "inductive" : "capacitive",
+        "reactive_direction"=>_reactive_direction(values.q),
         "formulas"=>[candidate.provenance[k].transformation for k in (:s,:i,:pf) if haskey(values,k)])
 end
 
@@ -428,24 +436,24 @@ const _CABLE_DRAFT_FIELDS = (
     ("base","Three-phase base","MVA"), ("voltage","Line voltage RMS","kV"), ("frequency","Frequency","Hz"),
 )
 
-function _draft_cable_preview(parameters)
+function _draft_fields(parameters,schema)
     isempty(parameters) && return Dict("fields"=>[
         Dict("key"=>key,"label"=>label,"unit"=>unit,
-            "choices"=>key=="state" ? ["Open","Closed"] : String[]) for (key,label,unit) in _CABLE_DRAFT_FIELDS])
+            "choices"=>key=="state" ? ["Open","Closed"] : String[]) for (key,label,unit) in schema])
     reject(message) = throw(ServiceError("INVALID_REQUEST",message))
-    Set(keys(parameters)) == Set(["inputs"]) || reject("Supply only the cable inputs.")
+    Set(keys(parameters)) == Set(["inputs"]) || reject("Supply only the calculator inputs.")
     entries = parameters["inputs"]
-    entries isa AbstractVector && length(entries)==length(_CABLE_DRAFT_FIELDS) ||
-        reject("Supply every cable input exactly once.")
+    entries isa AbstractVector && length(entries)==length(schema) ||
+        reject("Supply every calculator input exactly once.")
     raw = Pair{String,String}[]
     for entry in entries
         entry isa AbstractDict && Set(keys(entry))==Set(["key","unit","value"]) ||
             reject("Supply the field name, unit and value.")
         key = _required_string(entry,"key";maximum_bytes=32)
-        any(p->first(p)==key,raw) && reject("Repeated cable input $key.")
-        idx = findfirst(row->first(row)==key,_CABLE_DRAFT_FIELDS)
-        isnothing(idx) && reject("Unknown cable input $key.")
-        _,label,unit = _CABLE_DRAFT_FIELDS[idx]
+        any(p->first(p)==key,raw) && reject("Repeated calculator input $key.")
+        idx = findfirst(row->first(row)==key,schema)
+        isnothing(idx) && reject("Unknown calculator input $key.")
+        _,label,unit = schema[idx]
         entry["unit"] === nothing && reject("Check the unit for $label.")
         isequal(entry["unit"],unit) || reject("Check the unit for $label.")
         value = entry["value"]
@@ -453,7 +461,51 @@ function _draft_cable_preview(parameters)
             !any(iscntrl,value) || reject("Enter $label.")
         push!(raw,key=>String(value))
     end
-    fields = Dict(raw)
+    return Dict(raw)
+end
+
+const _LOAD_DRAFT_FIELDS = (
+    ("id","Load ID",""), ("p","P · Absorbed power (three-phase)","kW"),
+    ("q","Q · Reactive power (three-phase)","kvar"), ("v","V_LL · Nominal line-to-line RMS","kV"),
+)
+
+function _draft_load_preview(parameters)
+    fields = _draft_fields(parameters,_LOAD_DRAFT_FIELDS)
+    isempty(parameters) && return fields
+    calc = AIMORA.PhysicalParameters
+    function decimal(key)
+        try
+            AIMORAProject.parse_exact_decimal(fields[key])
+        catch err
+            err isa Union{ArgumentError,AIMORAProject.SemanticValidationError} || rethrow()
+            throw(ServiceError("INVALID_REQUEST","Enter a decimal value for $key."))
+        end
+    end
+    kv = tryparse(Float64,string(decimal("v")))
+    !isnothing(kv) && isfinite(kv) && kv>0 ||
+        throw(ServiceError("INVALID_REQUEST","Enter a positive nominal voltage in kV."))
+    revision = calc.digest(Tuple(fields[key] for (key,_,_) in _LOAD_DRAFT_FIELDS))
+    source = "manual.load"
+    voltage = calc.Input(kv,:kV_LL,:user,source;locked=true)
+    _, candidate = _nominal_demand(fields["id"],revision,source,voltage,decimal("p"),decimal("q"))
+    values = candidate.values
+    outputs = [Dict{String,Any}("name"=>name,"real"=>values[key],"unit"=>unit,
+        "formula"=>candidate.provenance[key].transformation,
+        "dependencies"=>[getproperty((p="P",q="Q",v="V_LL",s="S"),k) for k in candidate.dependencies[key]])
+        for (key,name,unit) in ((:s,"Apparent power","kVA"),(:i,"Line current","A"),
+            (:pf,"Power factor","ratio")) if haskey(values,key)]
+    return Dict{String,Any}("source"=>source,"method"=>calc.VERSION_ID,
+        "signature"=>candidate.signature,"outputs"=>outputs,
+        "power_factor_defined"=>haskey(values,:pf),
+        "reactive_direction"=>_reactive_direction(values.q))
+end
+
+_reactive_direction(q) = iszero(q) ? "none" : q > 0 ? "inductive" : "capacitive"
+
+function _draft_cable_preview(parameters)
+    fields = _draft_fields(parameters,_CABLE_DRAFT_FIELDS)
+    isempty(parameters) && return fields
+    reject(message) = throw(ServiceError("INVALID_REQUEST",message))
     function number(key)
         value = tryparse(Float64,fields[key])
         !isnothing(value) && isfinite(value) && occursin(r"^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$",fields[key]) ||

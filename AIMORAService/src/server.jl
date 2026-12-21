@@ -395,6 +395,10 @@ function _dispatch_application_request!(
         return ServiceReply(result = _calculation_errors() do
             Base.inferencebarrier(_draft_cable_preview)(parameters)
         end)
+    elseif method == "calculator.load_draft"
+        return ServiceReply(result = _calculation_errors() do
+            Base.inferencebarrier(_draft_load_preview)(parameters)
+        end)
     elseif method == "calculator.preview"
         _, provider = _semantic_edit_provider(state,parameters)
         isnothing(provider.preview_calculation) &&
