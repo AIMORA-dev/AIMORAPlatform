@@ -157,6 +157,10 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     elseif !isempty(options)
         _fixed_port_fields!(fields, choices, editable_ratings, project, asset, options, session.inline_updates)
     end
+    if session.inline_updates && equipment_class == "asset.ac_static_load" && _is_balanced_feeder(project) &&
+        any(r -> r.model == AIMORAProject._PQ_MODEL, asset.realizations)
+        push!(fields["general"],("calculator.load","Calculate","Balanced demand at nominal voltage"))
+    end
     if any(x -> string(x.path) == "policy.length_locked" && x.value isa Bool,asset.common) && _is_balanced_feeder(project)
         push!(fields["general"],("calculator.branch","Calculate","Series cable parameters"))
     end

@@ -206,7 +206,7 @@ function _feeder_description(project)
                     "p_text"=>_engineering_decimal_text(demand.p_kw),
                     "q_text"=>_engineering_decimal_text(demand.q_kvar))
             end
-            result[scenario] = Dict("valid"=>isempty(issues),"loads"=>loads,
+            result[scenario] = Dict("valid"=>isempty(issues),"loads"=>loads,"nominal_load_preview"=>true,
                 "reason"=>_feeder_reasons(issues))
         catch err
             err isa Union{ServiceError,AIMORAProject.SemanticValidationError} || rethrow()
@@ -271,10 +271,18 @@ function _feeder_demand_edit(session,action,request)
             p.parse_exact_decimal(text("p_w")),p.parse_exact_decimal(text("q_var")),_AUTHORING_PROVENANCE;
             connection)
     end
-    Set(keys(attrs)) == Set(("scenario","p_kw","q_kvar")) ||
+    reviewed = Set(keys(attrs)) == Set(("scenario","p_kw","q_kvar","baseline","reviewed"))
+    reviewed || Set(keys(attrs)) == Set(("scenario","p_kw","q_kvar")) ||
         _feeder_error("Supply one scenario with both kW and kvar.")
-    return p.plan_balanced_demand(session.revision.project,action,owner,text("scenario"),
-        p.parse_exact_decimal(text("p_kw")),p.parse_exact_decimal(text("q_kvar")),_AUTHORING_PROVENANCE)
+    scenario = text("scenario")
+    active,reactive = p.parse_exact_decimal(text("p_kw")),p.parse_exact_decimal(text("q_kvar"))
+    if reviewed
+        current = _load_calculation(session,owner.value,scenario,active,reactive)
+        all(k -> current[k] == text(k), ("baseline","reviewed")) ||
+            throw(ServiceError("REVISION_CONFLICT","Review the changed load calculation again."))
+    end
+    return p.plan_balanced_demand(session.revision.project,action,owner,scenario,
+        active,reactive,_AUTHORING_PROVENANCE)
 end
 
 function _feeder_result(case,result)

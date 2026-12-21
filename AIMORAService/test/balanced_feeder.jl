@@ -73,4 +73,67 @@ include(joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","exampl
         verify(opened.value.project)
     end
 end
+
+@testset "Balanced load calculation uses signed demand and the connected nominal bus" begin
+    mktempdir() do root
+        path = joinpath(root,"loads.aimora.yaml")
+        @test !isnothing(save_project(path,balanced_feeder()).value)
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"load.sock"),
+            session_token=repeat("l",64),allowed_roots=[root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:request)),method,args).result
+        stage = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        pid = stage["project_id"]
+        original = stage["revision"]
+        fields(p,q) = [Dict("field"=>"demand.active","unit"=>"kW","value"=>p),
+                       Dict("field"=>"demand.reactive","unit"=>"kvar","value"=>q)]
+        preview(items; scenario="Base", id="L35") = send("calculator.preview",Dict(
+            "project_id"=>pid,"base_revision"=>stage["revision"],"asset"=>id,
+            "scenario"=>scenario,"updates"=>items))
+        function edit(attrs; operation="study.edit_demand")
+            send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+                "transaction_id"=>string(gensym(:load)),"operation"=>operation,"attributes"=>attrs,
+                "semantic_ids"=>startswith(operation,"edit.") ? [] : ["L35"],"points"=>[]))
+        end
+        inductive = preview(fields("30","40"))
+        @test inductive["bus"] == "bus.load35"
+        @test inductive["nominal_kv_ll"] == 0.4
+        @test inductive["apparent_kva"] ≈ 50.0
+        @test inductive["nominal_current_a"] ≈ 50 / (sqrt(3)*0.4)
+        @test inductive["power_factor"] ≈ 0.6
+        @test inductive["reactive_direction"] == "inductive"
+        @test length(inductive["formulas"]) == 3
+        @test preview(reverse(fields("30","40"))) == inductive
+        capacitive = preview(fields("30","-40"))
+        @test capacitive["reactive_direction"] == "capacitive"
+        @test capacitive["reviewed"] != inductive["reviewed"]
+        @test preview(fields("0","0"))["power_factor"] === nothing
+        @test preview(fields("0","1"))["power_factor"] == 0.0
+        @test preview(fields("1","0"))["power_factor"] == 1.0
+        @test_throws ServiceError preview(fields("1","2");id="T01")
+        @test_throws ServiceError preview(fields("-1","2"))
+        @test_throws ServiceError preview(fields("1","2")[1:1])
+        @test_throws ServiceError preview(repeat(fields("1","2"),2))
+        bad = fields("1","2")
+        bad[2]["unit"]="var"
+        @test_throws ServiceError preview(bad)
+        attrs = Dict("scenario"=>"Base","baseline"=>inductive["baseline"],
+            "reviewed"=>inductive["reviewed"],"p_kw"=>"30","q_kvar"=>"40")
+        for (k,v) in (("scenario","Peak"),("baseline",repeat("0",64)),("q_kvar","-40"),
+                      ("p_kw","30.00000000000000001"),("output","50"))
+            @test_throws ServiceError edit(merge(attrs,Dict(k=>v)))
+        end
+        @test send("project.describe",Dict("project_id"=>pid))["revision"] == original
+        stage = edit(attrs)
+        @test stage["revision"] != original
+        @test_throws ServiceError edit(attrs)
+        stage = edit(Dict();operation="edit.undo")
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        demand(scenario) = balanced_load_demand(open_project(path).value.project,ProjectId("L35"),scenario)
+        @test demand("Base").p_kw == parse_exact_decimal("35")
+        stage = edit(Dict();operation="edit.redo")
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        @test demand("Base") == (p_kw=parse_exact_decimal("30"),q_kvar=parse_exact_decimal("40"))
+        @test demand("Peak") == (p_kw=parse_exact_decimal("60"),q_kvar=parse_exact_decimal("25"))
+    end
+end
 end

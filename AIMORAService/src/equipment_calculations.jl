@@ -287,6 +287,69 @@ function _series_sources(project,asset,record)
     return rows
 end
 
+# These are three-phase nameplate-basis quantities, independent of any solved voltage.
+function _load_calculation(session, id, scenario, active, reactive)
+    calc = AIMORA.PhysicalParameters
+    revision = drafting_revision(session)
+    project = session.revision.project
+    case = _balanced_case(project,scenario,revision)
+    matches = filter(l -> l.id == id, case.loads)
+    length(matches) == 1 || _feeder_error("Select a balanced constant-power load.")
+    load = only(matches)
+    bus = only(b for b in case.buses if b.id == load.bus)
+    active.coefficient >= 0 || _feeder_error("Enter nonnegative absorbed kW.")
+    function scalar(value, key)
+        x = tryparse(Float64,string(value))
+        !isnothing(x) && isfinite(x) && (value.coefficient == 0 || !iszero(x)) ||
+            throw(calc.CalculationError(:invalid_input,key,"Demand exceeds the supported range."))
+        return x
+    end
+    source = string(id,".",scenario)
+    # Both signed components are supplied. Never back-solve Q from power factor.
+    baseline, candidate = try
+        inputs = [:p => calc.Input(load.p_kw,:kW,:imported,source),
+                  :q => calc.Input(load.q_kvar,:kvar,:imported,source),
+                  :v => calc.Input(bus.nominal_kv,:kV_LL,:imported,bus.id; locked=true)]
+        current = calc.ac(id,case.revision,inputs,())
+        changes = [:p => calc.Input(scalar(active,:p),:kW,:user,source),
+                   :q => calc.Input(scalar(reactive,:q),:kvar,:user,source)]
+        targets = active.coefficient == 0 && reactive.coefficient == 0 ? (:s,:i) : (:s,:i,:pf)
+        current, calc.preview_ac(id,case.revision,current,changes,targets;
+            current_signature=current.signature)
+    catch err
+        err isa ArgumentError || rethrow()
+        throw(calc.CalculationError(:invalid_input,:demand,sprint(showerror,err)))
+    end
+    values = candidate.values
+    reviewed = calc.digest((candidate.signature,source,bus.id,string(active),string(reactive)))
+    return Dict{String,Any}("asset"=>id,"revision"=>revision,"scenario"=>scenario,
+        "baseline"=>baseline.signature,"reviewed"=>reviewed,"bus"=>bus.id,
+        "nominal_kv_ll"=>values.v,"apparent_kva"=>values.s,"nominal_current_a"=>values.i,
+        "power_factor"=>get(values,:pf,nothing),
+        "reactive_direction"=>iszero(values.q) ? "none" : values.q > 0 ? "inductive" : "capacitive",
+        "formulas"=>[candidate.provenance[k].transformation for k in (:s,:i,:pf) if haskey(values,k)])
+end
+
+function _load_preview(session,id,scenario,entries)
+    values = Dict{String,AIMORAProject.ExactDecimal}()
+    for entry in entries
+        entry isa AbstractDict && Set(keys(entry)) == Set(("field","value","unit")) ||
+            throw(ServiceError("INVALID_REQUEST","Supply demand fields with explicit units."))
+        field = _required_string(entry,"field";maximum_bytes=32)
+        (field,entry["unit"]) in AIMORAProject._PQ_FIELDS ||
+            throw(ServiceError("INVALID_REQUEST","Use active kW and reactive kvar."))
+        haskey(values,field) && throw(ServiceError("INVALID_REQUEST","Repeated demand field."))
+        values[field] = try
+            AIMORAProject.parse_exact_decimal(_required_string(entry,"value";maximum_bytes=64))
+        catch err
+            err isa Union{ArgumentError,AIMORAProject.SemanticValidationError} || rethrow()
+            throw(ServiceError("INVALID_REQUEST","Enter exact numeric demand values."))
+        end
+    end
+    length(values)==2 || throw(ServiceError("INVALID_REQUEST","Supply both kW and kvar."))
+    return _load_calculation(session,id,scenario,values["demand.active"],values["demand.reactive"])
+end
+
 function _preview_calculation(session,parameters)
     p = AIMORAProject
     revision = _required_semantic_revision(parameters)
@@ -298,6 +361,10 @@ function _preview_calculation(session,parameters)
     entries = parameters["updates"]
     entries isa AbstractVector && length(entries) <= 16 ||
         throw(ServiceError("INVALID_REQUEST","Supply a bounded list of changes."))
+    if any(entry -> entry isa AbstractDict &&
+            get(entry,"field",nothing) in ("demand.active","demand.reactive"),entries)
+        return _load_preview(session,id,scenario,entries)
+    end
     updates = Pair{Symbol,p.ExactDecimal}[]
     for entry in entries
         entry isa AbstractDict && Set(keys(entry)) == Set(("field","value","unit")) &&
