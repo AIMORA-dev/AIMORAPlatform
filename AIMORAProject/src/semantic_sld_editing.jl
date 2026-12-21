@@ -491,7 +491,9 @@ function _plan_direct_conductor_replay(project::CanonicalProject, action::Projec
             allowed = (patch isa AddGraphElementPatch && patch.element isa ViewProjection) ||
                 (patch isa RemoveGraphElementPatch && patch.kind == GraphViewProjectionElement) ||
                 (patch isa AddDrawingRecordPatch && patch.record isa DrawingProjection) ||
-                (patch isa RemoveDrawingRecordPatch && drawing_record(project.drawings, patch.owner) isa DrawingProjection)
+                (patch isa RemoveDrawingRecordPatch && drawing_record(project.drawings, patch.owner) isa DrawingProjection) ||
+                (patch isa ReplaceDrawingRecordPatch && patch.record isa DrawingEntity &&
+                    _section_resize_history(project, patch.record, commands))
         end
         allowed || _semantic_fail(:invalid_conductor_history, "History may only replay the retained conductor edit.")
         push!(replay, _semantic_sld_command(action, length(replay) + 1, "conductor_history", patch))

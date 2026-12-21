@@ -794,6 +794,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         render_entity(entity)
         if haskey(sections,entity.identity.id) && entity.layer in visible_layers
             items[end]["bus_section_node"] = sections[entity.identity.id].value
+            items[end]["can_extend_board"] = true
         end
     end
     for route in project.drawings.routes
@@ -1537,6 +1538,9 @@ function _drafting_board_plan(session::DraftingSession, action, request, selecti
     end
     length(selection) == 1 || throw(ServiceError("INVALID_REQUEST", "Select one converted board."))
     attributes = request["attributes"]
+    extend_board = get(attributes, "extend_board", false)
+    extend_board isa Bool || throw(ServiceError("INVALID_REQUEST","Specify whether to extend the board."))
+    terminal_offsets = _drafting_projection_terminal_offsets
     replace_unused = get(attributes, "replace_unused", false)
     replace_unused isa Bool || throw(ServiceError("INVALID_REQUEST", "Specify whether to replace unused taps."))
     if any(key -> haskey(attributes,key), ("first_x","count","spacing"))
@@ -1545,9 +1549,9 @@ function _drafting_board_plan(session::DraftingSession, action, request, selecti
             throw(ServiceError("INVALID_REQUEST", "Enter a tap count between 1 and 64 without separate points."))
         coordinate(key) = AIMORAProject.parse_exact_decimal(_required_string(attributes, key; maximum_bytes=64))
         return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection),
-            coordinate("first_x"), Int(count), coordinate("spacing"); replace_unused)
+            coordinate("first_x"), Int(count), coordinate("spacing"); replace_unused, extend_board, terminal_offsets)
     end
-    return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection), points; replace_unused)
+    return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection), points; replace_unused, extend_board, terminal_offsets)
 end
 
 function _drafting_plan(session::DraftingSession, request)
