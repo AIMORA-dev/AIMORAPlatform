@@ -341,6 +341,89 @@ end
         @test after.drawings.labels == project.drawings.labels
         @test after.asset_library == project.asset_library
         @test all(p->p in after.drawings.projections,project.drawings.projections)
+
+        contacts(s=scene()) = Dict(i["projection_id"] => i for i in s["symbol_instances"]
+            if get(i,"bus_section","") == line)
+        tap_at(x) = only(id for (id,i) in contacts() if only(i["electrical_ports"])["point"] == [x,223])
+        target = tap_at(280)
+        wired = tap_at(140)
+        @test contacts()[target]["movable_tap_x"] == "280"
+        @test !haskey(contacts()[wired],"movable_tap_x")
+        function reject_move(id,x; revision=stage["revision"], extra=Dict())
+            before = send("project.describe",Dict("project_id"=>pid))
+            @test_throws ServiceError send("semantic.commit",Dict("project_id"=>pid,
+                "base_revision"=>revision,"transaction_id"=>string(gensym(:move)),
+                "operation"=>"busbar.move_tap","semantic_ids"=>[line,id],"points"=>[],
+                "attributes"=>merge(Dict("x"=>x),extra)))
+            @test send("project.describe",Dict("project_id"=>pid)) == before
+        end
+        move_tap(x) = edit("busbar.move_tap",[line,target];attrs=Dict("x"=>x))
+        reject_move(wired,"260")
+        reject_move(lead,"260")
+        for x in ("44","606","45","140","280.0","",280)
+            reject_move(target,x)
+        end
+        reject_move(target,"260";extra=Dict("extend_board"=>true))
+        for stroke in ([[250,200],[250,240]], [[245,223],[251,223]])
+            edit("draw.line",String[],stroke)
+            reject_move(target,"250")
+            @test edit("edit.undo")["drawing_scene"] == extended
+        end
+        edit("draw.line",String[],[[280,200],[280,240]])
+        reject_move(target,"260")
+        @test edit("edit.undo")["drawing_scene"] == extended
+        edit("busbar.add_taps",[line],[[640,223]];attrs=extend)
+        reject_move(target,"633")
+        @test edit("edit.undo")["drawing_scene"] == extended
+        edit("busbar.add_taps",[line];attrs=zero)
+        reject_move(target,"0")
+        reject_move(target,"-0")
+        reject_move(tap_at(0),"0")
+        @test edit("edit.undo")["drawing_scene"] == extended
+        old_revision = stage["revision"]
+        @test move_tap("260.125")["invalidations"] == ["views"]
+        @test tap_at(260.125) == target
+        @test contacts()[target]["movable_tap_x"] == "260.125"
+        @test board() == board(extended)
+        @test all(id == target || contacts()[id] == i for (id,i) in contacts(extended))
+        moved = scene()
+        reject_move(target,"250";revision=old_revision)
+        @test edit("edit.undo")["drawing_scene"] == extended
+        @test edit("edit.redo")["drawing_scene"] == moved
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == moved
+        final = open_project(path).value.project
+        @test final.graphs == after.graphs
+        @test final.drawings.routes == after.drawings.routes
+        @test final.drawings.labels == after.drawings.labels
+        @test final.drawings.entities == after.drawings.entities
+        @test final.asset_library == after.asset_library
+        prior_tap = drawing_record(after.drawings,ProjectId(target))
+        new_tap = drawing_record(final.drawings,ProjectId(target))
+        @test new_tap.semantic_projection == prior_tap.semantic_projection
+        @test_throws SemanticValidationError AIMORAProject._apply_patch(after,ReplaceDrawingRecordPatch(new_tap))
+        for (locked_id,code) in ((prior_tap.identity.id,:locked_section_tap),(prior_tap.bus_section,:locked_section))
+            lock = DrawingLock(ObjectIdentity(ProjectId("user.lock")),locked_id,[DrawingPositionLock],
+                prior_tap.provenance;reason="Reviewed contact position")
+            locked,_ = AIMORAProject._apply_patch(after,AddDrawingRecordPatch(lock))
+            validate_project(locked)
+            try
+                plan_bus_section_tap_move(locked,ProjectId("action.move"),prior_tap.view,
+                    prior_tap.bus_section,prior_tap.identity.id,new_tap.position.x;
+                    terminal_offsets=AIMORAService._drafting_projection_terminal_offsets)
+                @test false
+            catch e
+                @test e isa SemanticValidationError && e.code == code
+            end
+        end
+        @test new_tap.position.x == parse_exact_decimal("260.125")
+        @test all(p.identity.id.value == target || p in final.drawings.projections
+            for p in after.drawings.projections)
     end
 end
 end

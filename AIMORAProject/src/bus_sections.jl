@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-export plan_bus_section_conversion, plan_bus_section_taps
+export plan_bus_section_conversion, plan_bus_section_taps, plan_bus_section_tap_move
 
 # Signed zero is meaningful in stored quantities, but coincides on the drawing.
 function _section_axis(value)
@@ -59,7 +59,7 @@ end
 
 # Only an interior crossing of two strokes is unambiguous. Never add a tap
 # there, cover a conductor endpoint, or extend along a coincident stroke.
-function _section_with_taps(project, line, points, terminal_offsets; extend_board, replace_unused)
+function _section_with_taps(project, line, points, terminal_offsets; extend_board, replace_unused, moving = nothing)
     a, b = line.points
     x(p) = exact_rational(p.x)
     all(p -> p.y == a.y, points) ||
@@ -100,6 +100,7 @@ function _section_with_taps(project, line, points, terminal_offsets; extend_boar
     end
     for projection in project.drawings.projections
         projection.view == line.container || continue
+        projection.identity.id == moving && continue
         touches(projection.position) && conflict()
         isempty(projection.terminal_bindings) && continue
         isnothing(terminal_offsets) && _semantic_fail(:missing_terminal_geometry,
@@ -161,9 +162,7 @@ function _section_plan(project, action, view, line, node_id, points;
     end
     retained = Set{NTuple{2,Rational{BigInt}}}()
     if replace_unused
-        connections = Set(c.identity.id for c in project.graphs.physical_connections if c.node == node_id)
-        occupied = Set(_section_point(last(route.points)) for route in project.drawings.routes if
-            route.view == view.identity.id && route.semantic_connection in connections)
+        occupied = _section_endpoints(project, view.identity.id)
         for tap in project.drawings.projections
             tap.bus_section == line.identity.id || continue
             _section_point(tap.position) in occupied && continue
@@ -240,4 +239,67 @@ function plan_bus_section_taps(project::CanonicalProject, action::ProjectId,
         i < count && (x = _drafting_coordinate_sum(x, spacing))
     end
     return plan_bus_section_taps(project, action, view_id, line_id, points; replace_unused, extend_board, terminal_offsets)
+end
+
+# Keep authored route endpoints fixed even when no electrical node owns the stroke.
+function _section_endpoints(project, view)
+    return Set(_section_point(p) for route in project.drawings.routes if route.view == view
+        for p in (first(route.points), last(route.points)))
+end
+
+function _movable_section_tap(tap, endpoints, locks)
+    return !isnothing(tap.bus_section) && !(_section_point(tap.position) in endpoints) &&
+        !(tap.identity.id in locks) && !(tap.bus_section in locks)
+end
+
+"""Move one named, unoccupied board contact in its original view without changing its node.
+
+Supply terminal_offsets(project, projection) to check bound equipment in the view.
+The destination must lie on the current span and clear all other contacts and strokes.
+"""
+function plan_bus_section_tap_move(project::CanonicalProject, action::ProjectId,
+    view_id::ProjectId, line_id::ProjectId, tap_id::ProjectId, x::ExactDecimal;
+    terminal_offsets = nothing)
+    _, line = _editable_section(project, view_id, line_id)
+    tap = drawing_record(project.drawings, tap_id)
+    tap isa DrawingProjection && tap.view == view_id && tap.bus_section == line_id ||
+        _semantic_fail(:invalid_section_tap, "Choose an unused tap on this board.")
+    locks = Set(lock.owner for lock in project.drawings.locks)
+    tap_id in locks && _semantic_fail(:locked_section_tap, "Unlock this tap before moving it.")
+    _movable_section_tap(tap, _section_endpoints(project, view_id), locks) ||
+        _semantic_fail(:occupied_section_tap, "A lead ends on this tap. Choose an unused tap.")
+    start = _section_point(tap.position)
+    destination = DrawingCoordinate(x, tap.position.y)
+    _section_point(destination) != start ||
+        _semantic_fail(:unchanged_section_tap, "Choose a different X position.")
+    _on_section(line, destination) ||
+        _semantic_fail(:detached_section_tap, "Keep the new X within the existing board.")
+    # Check the source too. A later stroke over a free tap must not make
+    # the inverse move ambiguous.
+    _section_with_taps(project, line, [tap.position, destination], terminal_offsets;
+        extend_board = false, replace_unused = false, moving = tap_id)
+    replacement = DrawingProjection(tap.identity, tap.view, tap.semantic_projection,
+        tap.layer, destination, tap.rotation_degrees, tap.scale, tap.provenance;
+        bus_section = line_id)
+    # Generic replacement forbids moving a registered contact. Keep both patches
+    # in a single transaction, with one inverse and no change to the graph.
+    commands = [
+        _semantic_sld_command(action, 1, "remove_tap", RemoveDrawingRecordPatch(tap_id)),
+        _semantic_sld_command(action, 2, "restore_tap", AddDrawingRecordPatch(replacement)),
+    ]
+    return _semantic_sld_plan(project, commands; physical_topology_changed = false)
+end
+
+function _section_tap_replay(project, action, commands, terminal_offsets)
+    invalid() = _semantic_fail(:invalid_section_history, "Expected one retained board tap move.")
+    length(commands) == 2 || invalid()
+    remove, add = first(commands).patch, last(commands).patch
+    remove isa RemoveDrawingRecordPatch && add isa AddDrawingRecordPatch &&
+        add.record isa DrawingProjection || invalid()
+    target = add.record
+    target.identity.id == remove.owner && !isnothing(target.bus_section) || invalid()
+    plan = plan_bus_section_tap_move(project, action, target.view, target.bus_section,
+        remove.owner, target.position.x; terminal_offsets)
+    last(plan.commands).patch.record == target || invalid()
+    return plan
 end
