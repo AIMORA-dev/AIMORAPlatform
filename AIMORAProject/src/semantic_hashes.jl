@@ -105,7 +105,7 @@ _canonical_quantity_signature(project::CanonicalProject, quantity::ScalarQuantit
 
 function _canonical_quantity_signature(project::CanonicalProject, quantity::ComplexQuantity)
     unit = lookup_unit(project.units, quantity.unit)
-    unit.affine == UnitLinear ||
+    unit.affine_kind == UnitLinear ||
         _semantic_fail(:complex_affine_quantity, "complex semantic quantity cannot use an affine unit")
     real = exact_rational(quantity.real) * unit.scale
     imag = exact_rational(quantity.imag) * unit.scale
@@ -183,6 +183,7 @@ function _write_semantic_signature(buffer::IOBuffer, project::CanonicalProject, 
     for name in fieldnames(type)
         # Absent optional drawing attributes preserve signatures of earlier files.
         value isa DrawingProjection && name == :bus_section && isnothing(value.bus_section) && continue
+        value isa DrawingRoute && name == :automatic_elbow && !value.automatic_elbow && continue
         value isa DrawingSheet && name in (:frame, :title, :index) && isnothing(getfield(value, name)) && continue
         layer == HashPhysicalModel && name in (:provenance, :access) && continue
         first || write(buffer, ',')

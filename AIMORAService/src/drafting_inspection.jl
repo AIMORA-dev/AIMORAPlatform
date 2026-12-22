@@ -29,6 +29,7 @@ end
 function _drafting_rating_history_available(entries, asset_id)
     isempty(entries) && return false
     entry = last(entries)
+    entry.kind == :calculation && return all(c -> c.patch.owner.value == asset_id,entry.forward)
     if entry.kind == :equipment_model
         return any(c -> c.patch isa Union{AIMORAProject.SetAssetCommonPropertyPatch,
             AIMORAProject.UnsetAssetCommonPropertyPatch} && c.patch.owner.value == asset_id, entry.forward)
@@ -155,6 +156,16 @@ function _drafting_inspection_document(session::DraftingSession, identity)
             for option in _placement_models(model["catalog"], true)]
     elseif !isempty(options)
         _fixed_port_fields!(fields, choices, editable_ratings, project, asset, options, session.inline_updates)
+    end
+    if session.inline_updates && equipment_class == "asset.ac_static_load" && _is_balanced_feeder(project) &&
+        any(r -> r.model == AIMORAProject._PQ_MODEL, asset.realizations)
+        push!(fields["general"],("calculator.load","Calculate","Balanced demand at nominal voltage"))
+    end
+    if any(x -> string(x.path) == "policy.length_locked" && x.value isa Bool,asset.common) && _is_balanced_feeder(project)
+        push!(fields["general"],("calculator.branch","Calculate","Series cable parameters"))
+    end
+    if !isnothing(model) && model["id"] == "transformer.two_winding_tests" && _is_balanced_feeder(project)
+        push!(fields["general"],("calculator.branch","Calculate","Transformer series parameters"))
     end
     conventions = _drawing_convention_choices(asset)
     if session.inline_updates && length(conventions) > 1

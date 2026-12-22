@@ -359,3 +359,66 @@ using Dates
 end
 
 record_project_conformance!(:semantic_sld_editing)
+
+@testset "Automatic terminal elbows retract without deleting authored bends" begin
+    fixture = drawing_project_fixture()
+    route = fixture.route
+    point(x, y) = fixture.coordinate(string(x), string(y))
+    move = AIMORAProject._route_with_moved_terminal
+    original = first(route.points)
+    moved = move(route, point(15, 5))
+    @test collect(moved.points) == [point(15, 5), point(40, 5), point(40, 25)]
+    @test moved.automatic_elbow
+    @test move(moved, original) == route
+    @test move(move(moved, point(20, 45)), original) == route
+
+    # An authored right angle is visually indistinguishable from an automatic one.
+    manual = DrawingRoute(route.identity, route.view, route.layer, collect(moved.points),
+        route.provenance; semantic_connection = route.semantic_connection, style = route.style)
+    for (first_point, bend, endpoint, away, approach) in (
+        (point(350,115), point(350,130), point(370,130), point(400,115), point(350,115)),
+        (point(115,350), point(130,350), point(130,370), point(115,400), point(115,350)),
+    )
+        detour = DrawingRoute(route.identity, route.view, route.layer,
+            [first_point, bend, endpoint], route.provenance;
+            semantic_connection = route.semantic_connection)
+        shifted = move(detour, away)
+        @test collect(shifted.points) == [away, approach, bend, endpoint]
+        @test move(shifted, first_point) == detour
+    end
+    path = [point(350,115), point(350,130), point(370,130), point(370,145),
+        point(350,145), point(350,155)]
+    loop = DrawingRoute(route.identity, route.view, route.layer, path, route.provenance;
+        semantic_connection = route.semantic_connection)
+    for y in (130, 140, 145)
+        @test semantic_error_code(() -> move(loop, point(400, y))) == :conductor_route_self_contact
+        @test collect(loop.points) == path
+    end
+    @test collect(move(loop, point(400, 115)).points) == [point(400,115); path]
+    @test manual != moved
+    @test move(move(manual, point(10, 15)), first(manual.points)) == manual
+    @test_throws SemanticValidationError DrawingRoute(route.identity, route.view, route.layer,
+        collect(route.points), route.provenance;
+        semantic_connection = route.semantic_connection, automatic_elbow = true)
+    @test_throws SemanticValidationError move(moved, last(route.points))
+
+    updated = replay_commands(fixture.project, [ProjectCommand(ProjectId("route.adjust"),
+        ReplaceDrawingRecordPatch(moved))])
+    authored_shape = replay_commands(fixture.project, [ProjectCommand(ProjectId("route.manual"),
+        ReplaceDrawingRecordPatch(manual))])
+    @test project_view_hash(updated) != project_view_hash(authored_shape)
+    @test project_physics_hash(updated) == project_physics_hash(authored_shape)
+    stored = serialize_drawing_workspace(ProjectId("project.route"), updated.drawings)
+    parsed = parse_drawing_workspace(collect(stored.value.bytes); source_name = "route.json")
+    fresh = unverified_with_drawings(updated, parsed.value.workspace)
+    restored = drawing_record(fresh.drawings, route.identity.id)
+    @test restored == moved
+    @test move(restored, original) == route
+    plan = AIMORAProject.plan_conductor_route_grip(fresh, ProjectId("route.grip"), route.view,
+        route.identity.id, :move, 2, point(42, 5))
+    edited = replay_commands(fresh, collect(plan.commands))
+    authored = drawing_record(edited.drawings, route.identity.id)
+    @test !authored.automatic_elbow
+    @test move(move(authored, point(15, 18)), first(authored.points)) == authored
+    @test project_physics_hash(edited) == project_physics_hash(fixture.project)
+end

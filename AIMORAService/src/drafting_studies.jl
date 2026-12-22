@@ -70,8 +70,12 @@ function _drafting_study_description(project; writable = false)
         "can_run_transient" => !isnothing(readiness.input),
         "transient_readiness" => readiness.reason,
     )
-    if _is_balanced_feeder(project)
+    if _is_conductor_feeder(project)
+        result["conductor_feeder"] = _conductor_description(project)
+        result["can_edit_demand"] = writable
+    elseif _is_balanced_feeder(project)
         result["balanced_feeder"] = _feeder_description(project)
+        result["switchable_links"] = _switchable_links(project)
         result["can_edit_demand"] = writable
     end
     if !isnothing(readiness.settings)
@@ -115,7 +119,10 @@ function _run_drafting_study(session::DraftingSession, parameters)
     revision == drafting_revision(session) ||
         throw(ServiceError("REVISION_CONFLICT", "The circuit changed before the study started."))
     project = session.revision.project
+    _is_conductor_feeder(project) && return _run_conductor_feeder(session,parameters,revision)
     _is_balanced_feeder(project) && return _run_balanced_feeder(session,parameters,revision)
+    all(key -> key in ("project_id","base_revision"),keys(parameters)) ||
+        throw(ServiceError("STUDY_REJECTED", "The series RLC transient accepts only the project and revision."))
     readiness = _drafting_study_readiness(project)
     input = readiness.input
     isnothing(input) && throw(ServiceError("STUDY_REJECTED", readiness.reason))

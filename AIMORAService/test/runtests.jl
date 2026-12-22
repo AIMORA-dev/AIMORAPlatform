@@ -61,3 +61,6 @@ include("drafting_analytic_transform_bounds.jl")
 include("drafting_ellipse_axes.jl")
 
 include("drafting_entity_appearance_matrix.jl")
+
+include("cable_draft.jl")
+include("load_draft.jl")

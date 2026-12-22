@@ -77,6 +77,7 @@ function register_drafting_session!(
                 "equipment_catalog" => AIMORACatalogs.native_equipment_library_document(; authoring = true),
                 "equipment_library" => _drafting_equipment_library(session))),
         save = parameters -> _save_drafting_session!(state, String(project_id), session, registered_path, parameters),
+        preview_calculation = parameters -> _preview_calculation(session,parameters),
         run_study = parameters -> _run_drafting_study(session, parameters),
     )
     register_semantic_edit_provider!(state, project_id, provider)
@@ -111,6 +112,9 @@ const _DRAFTING_EQUIPMENT_SYMBOLS = Dict(
 )
 
 const _DRAFTING_MODEL_SYMBOLS = Dict(
+    AIMORAProject.conductor_asset_type(:grid) => "power.grid_supply",
+    AIMORAProject.conductor_asset_type(:overhead) => "network.overhead_line",
+    AIMORAProject.conductor_asset_type(:leg) => "load.static",
     AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.source) => "power.step_voltage_source",
     AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.branch) => "passive.series_rl_branch",
     AIMORAProject._series_rlc_type(AIMORAProject._SERIES_RLC_TYPES.capacitor) => "passive.shunt_capacitor",
@@ -783,13 +787,26 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
     end
     sections = Dict(p.bus_section => graph_projections[p.semantic_projection].semantic_owner
         for p in project.drawings.projections if p.view == view_id && !isnothing(p.bus_section))
-    occupied_taps = Set((route_nodes[r.semantic_connection],last(r.points)) for r in project.drawings.routes
+    section_counts = Dict{AIMORAProject.ProjectId,Int}()
+    contact_counts = Dict{AIMORAProject.ProjectId,Int}()
+    if !isempty(sections)
+        for p in project.drawings.projections
+            id = p.semantic_projection
+            contact_counts[id] = get(contact_counts, id, 0) + 1
+            isnothing(p.bus_section) && continue
+            section_counts[p.bus_section] = get(section_counts, p.bus_section, 0) + 1
+        end
+    end
+    endpoints = isempty(sections) ? nothing : AIMORAProject._section_endpoints(project, view_id)
+    locks = Set(lock.owner for lock in project.drawings.locks)
+    occupied_taps = Set((route_nodes[r.semantic_connection],AIMORAProject._section_point(last(r.points))) for r in project.drawings.routes
         if !isempty(sections) && r.view == view_id && haskey(route_nodes,r.semantic_connection))
     for entity in project.drawings.entities
         entity.container == view_id || continue
         render_entity(entity)
         if haskey(sections,entity.identity.id) && entity.layer in visible_layers
             items[end]["bus_section_node"] = sections[entity.identity.id].value
+            items[end]["can_extend_board"] = true
         end
     end
     for route in project.drawings.routes
@@ -811,6 +828,8 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         asset = isnothing(label.bound_owner) ? nothing : get(semantic_assets, label.bound_owner, nothing)
         text = if !isnothing(feeder) && label.bound_field == "operating_point"
             feeder.scenario * "   /   Rev " * first(chopprefix(feeder.revision,"sha256:"),12)
+        elseif !isnothing(feeder) && !isnothing(label.bound_owner) && label.bound_field == "conductor_result"
+            get(feeder.captions,label.bound_owner.value,label.text)
         elseif !isnothing(asset) && label.bound_field in ("designator", "continuation")
             AIMORAProject._circuit_device_name(project, asset)
         elseif !isnothing(asset) && label.bound_field == "nameplate"
@@ -824,6 +843,9 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             label.text
         end
         add_item(label, "text", [label.anchor]; text)
+        if !plotting && !isnothing(feeder) && label.bound_field in ("operating_point","conductor_result")
+            items[end]["unstudied_text"] = label.text
+        end
     end
     balanced = _is_balanced_feeder(project)
     # Suppress repeated disclaimers only when the board's visible legend already prints
@@ -841,7 +863,7 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
         owner_id = semantic_projection.semantic_owner
         node = get(semantic_nodes, owner_id, nothing)
         board_tap = !isnothing(projection.bus_section)
-        free_tap = board_tap && !((owner_id, projection.position) in occupied_taps)
+        free_tap = board_tap && !((owner_id, AIMORAProject._section_point(projection.position)) in occupied_taps)
         symbol_id = if free_tap
             AIMORASymbols.ELECTRICAL_GRAPH_NODE_SYMBOL
         elseif board_tap || (!isnothing(node) && isempty(projection.terminal_bindings) &&
@@ -927,6 +949,12 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
                 "point" => display_point(projection.position))
             if board_tap
                 instance["bus_section"] = projection.bus_section.value
+                if free_tap && AIMORAProject._movable_section_tap(projection, endpoints, locks)
+                    instance["movable_tap_x"] = _drawing_measurement_decimal(projection.position.x)
+                    if section_counts[projection.bus_section] > 1 && contact_counts[projection.semantic_projection] == 1
+                        instance["can_remove_tap"] = true
+                    end
+                end
                 port["open"] = free_tap
                 port["label"] = port["open"] ? "Available board tap" : "Connected board tap"
             end
@@ -977,6 +1005,13 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             elseif symbol.id == "load.static" && mod(rotation.numerator, 360) == 180
                 offset = (-18, 19 * scale)
                 caption = replace(caption, " · " => "\n")
+            end
+            if balanced && symbol.id == "network.cable"
+                states = [x.value for x in asset.common if string(x.path) == "flow.closed"]
+                if !isempty(states)
+                    caption *= length(states) != 1 || !(only(states) isa Bool) ?
+                        " · STATE UNKNOWN" : only(states) ? " · CLOSED" : " · OPEN"
+                end
             end
             if !isnothing(feeder) && haskey(feeder.captions,owner_id.value)
                 caption *= "\n" * get(local_ends,owner_id.value,feeder.captions[owner_id.value])
@@ -1245,12 +1280,13 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     append!(description["edit_operations"], ["modify.extend", "modify.offset_through"])
     append!(description["edit_operations"], ["modify.link", "modify.unlink"])
     push!(description["edit_operations"], "view.switch")
-    session.inline_updates && _is_balanced_feeder(project) &&
+    session.inline_updates && (_is_balanced_feeder(project) || _is_conductor_feeder(project)) &&
         push!(description["edit_operations"], "study.edit_demand")
+    session.inline_updates && !isempty(_switchable_links(project)) && push!(description["edit_operations"],"study.switch_link")
     session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create"])
     if session.inline_updates && AIMORAProject.drawing_record(project.drawings, session.layer).visible &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
-        append!(description["edit_operations"], ["conductor.connect", "busbar.convert", "busbar.add_taps"])
+        append!(description["edit_operations"], ["conductor.connect", "busbar.convert", "busbar.add_taps", "busbar.move_tap", "busbar.remove_tap"])
     end
     append!(description["edit_operations"], sort!(collect(keys(_DRAFTING_LAYOUT_MODES))))
     merge!(description, _drafting_study_description(project; writable = session.inline_updates))
@@ -1518,8 +1554,27 @@ function _drafting_board_plan(session::DraftingSession, action, request, selecti
             "Select the board line and one registered lead ending on it."))
         return AIMORAProject.plan_bus_section_conversion(project, action, session.view, selection...)
     end
+    if operation == "busbar.remove_tap"
+        attrs = request["attributes"]
+        length(selection) == 2 && isempty(points) && length(attrs) == 1 &&
+            get(attrs, "confirmed", false) === true || throw(ServiceError("INVALID_REQUEST",
+                "Choose one board and one unused tap and confirm its removal."))
+        return AIMORAProject.plan_bus_section_tap_removal(project, action, session.view,
+            selection[1], selection[2]; terminal_offsets = _drafting_projection_terminal_offsets)
+    end
+    if operation == "busbar.move_tap"
+        attrs = request["attributes"]
+        length(selection) == 2 && isempty(points) && length(attrs) == 1 && haskey(attrs,"x") ||
+            throw(ServiceError("INVALID_REQUEST", "Choose one board, one unused tap and an exact X position."))
+        x = AIMORAProject.parse_exact_decimal(_required_string(attrs, "x"; maximum_bytes=64))
+        return AIMORAProject.plan_bus_section_tap_move(project, action, session.view,
+            selection[1], selection[2], x; terminal_offsets = _drafting_projection_terminal_offsets)
+    end
     length(selection) == 1 || throw(ServiceError("INVALID_REQUEST", "Select one converted board."))
     attributes = request["attributes"]
+    extend_board = get(attributes, "extend_board", false)
+    extend_board isa Bool || throw(ServiceError("INVALID_REQUEST","Specify whether to extend the board."))
+    terminal_offsets = _drafting_projection_terminal_offsets
     replace_unused = get(attributes, "replace_unused", false)
     replace_unused isa Bool || throw(ServiceError("INVALID_REQUEST", "Specify whether to replace unused taps."))
     if any(key -> haskey(attributes,key), ("first_x","count","spacing"))
@@ -1528,9 +1583,9 @@ function _drafting_board_plan(session::DraftingSession, action, request, selecti
             throw(ServiceError("INVALID_REQUEST", "Enter a tap count between 1 and 64 without separate points."))
         coordinate(key) = AIMORAProject.parse_exact_decimal(_required_string(attributes, key; maximum_bytes=64))
         return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection),
-            coordinate("first_x"), Int(count), coordinate("spacing"); replace_unused)
+            coordinate("first_x"), Int(count), coordinate("spacing"); replace_unused, extend_board, terminal_offsets)
     end
-    return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection), points; replace_unused)
+    return AIMORAProject.plan_bus_section_taps(project, action, session.view, only(selection), points; replace_unused, extend_board, terminal_offsets)
 end
 
 function _drafting_plan(session::DraftingSession, request)
@@ -1538,6 +1593,9 @@ function _drafting_plan(session::DraftingSession, request)
     action = AIMORAProject.ProjectId("action.drafting.h" * bytes2hex(sha256(request["transaction_id"])))
     operation = request["operation"]
     points = _drafting_points(request)
+    operation == "calculator.record_series" && return _record_transformer(session,action,request)
+    operation == "calculator.apply_length" && return _apply_length_preview(session,action,request)
+    operation == "study.switch_link" && return _switch_link(session,action,request)
     operation == "study.edit_demand" && return _feeder_demand_edit(session,action,request)
     if operation == "equipment.place"
         AIMORAProject.drawing_record(project.drawings, session.layer).visible ||
@@ -1556,7 +1614,7 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
-    operation in ("busbar.convert", "busbar.add_taps") &&
+    operation in ("busbar.convert", "busbar.add_taps", "busbar.move_tap", "busbar.remove_tap") &&
         return _drafting_board_plan(session, action, request, selection, points)
     if operation in ("sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create")
         session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
@@ -1672,7 +1730,7 @@ function _drafting_plan(session::DraftingSession, request)
                 "Choose one explicit projection; this asset has multiple representations in the active view."))
             projection = only(projections)
             isnothing(projection.bus_section) || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
-                "A board tap stays on its section. Add a tap at the new position."))
+                "Select the board and use Edit Taps to move an unused tap. Connected taps stay in place."))
             if operation == "modify.scale"
                 length(points) == 1 && !isempty(projection.terminal_bindings) ||
                     throw(ServiceError("SEMANTIC_EDIT_REJECTED", "Choose equipment and a single size pivot."))
@@ -1929,6 +1987,11 @@ function _drafting_plan(session::DraftingSession, request)
         entry = last(history)
         commands = operation == "edit.undo" ? entry.backward : entry.forward
         entry.kind in (:layout, :sheet) && return AIMORAProject.plan_layout_drawing_replay(project, action, commands)
+        entry.kind == :board_remove && return AIMORAProject._section_removal_replay(
+            project, action, entry.forward, entry.backward, operation == "edit.undo",
+            _drafting_projection_terminal_offsets)
+        entry.kind == :board_move && return AIMORAProject._section_tap_replay(
+            project, action, commands, _drafting_projection_terminal_offsets)
         entry.kind in (:conductor, :board) && return AIMORAProject._plan_direct_conductor_replay(
             project, action, commands; projection_only = entry.kind == :board)
         entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
@@ -1938,6 +2001,7 @@ function _drafting_plan(session::DraftingSession, request)
             return AIMORAProject._semantic_sld_plan(project, replay; physical_topology_changed =
                 any(c -> c.patch isa Union{AIMORAProject.AddGraphElementPatch,AIMORAProject.RemoveGraphElementPatch}, replay))
         end
+        entry.kind == :calculation && return AIMORAProject._series_replay(project,action,commands)
         entry.kind == :rating && return AIMORAProject._plan_engineering_field_replay(project, action, commands)
         return AIMORAProject.plan_drafting_command_replay(project, action, commands)
     end
@@ -2479,13 +2543,19 @@ function _commit_drafting!(session::DraftingSession, request)
             :sheet
         elseif haskey(_DRAFTING_LAYOUT_MODES, operation)
             :layout
+        elseif operation == "busbar.remove_tap"
+            :board_remove
+        elseif operation == "busbar.move_tap"
+            :board_move
         elseif operation in ("busbar.convert", "busbar.add_taps")
             :board
         elseif operation == "conductor.connect"
             :conductor
         elseif operation == "equipment.place" || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
             :equipment
-        elseif operation == "study.edit_demand"
+        elseif operation in ("calculator.apply_length","calculator.record_series")
+            :calculation
+        elseif operation in ("study.edit_demand","study.switch_link")
             :equipment_model
         elseif operation == "inspector.change_rating"
             haskey(request["attributes"], "model_inputs") ? :equipment_model : :rating
@@ -2567,7 +2637,7 @@ function _commit_drafting!(session::DraftingSession, request)
                 view_id, current = revision.project)
             view = AIMORAProject.drawing_record(revision.project.drawings, view_id)
             result["edit_operations"] = visible && session.inline_updates && !isnothing(view.semantic_view) ?
-                ["conductor.connect", "busbar.convert", "busbar.add_taps"] : String[]
+                ["conductor.connect", "busbar.convert", "busbar.add_taps", "busbar.move_tap", "busbar.remove_tap"] : String[]
         end
         isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)
         _bounded_drafting_response(session, result)

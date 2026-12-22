@@ -271,6 +271,9 @@ function _drawing_workspace_data(workspace::DrawingWorkspace)
         "style" => _drawing_optional_id(item.style),
         "provenance" => _drawing_provenance(item.provenance),
     ) for item in workspace.routes]
+    for (record, route) in zip(routes, workspace.routes)
+        route.automatic_elbow && (record["automatic_elbow"] = true)
+    end
     labels = [Dict(
         "identity" => _drawing_identity(item.identity),
         "view" => _drawing_id(item.view),
@@ -553,8 +556,17 @@ function _parse_drawing_workspace(payload)
                 ProjectId(_drawing_string(table["bus_section"], "bus section")) : nothing)
     end
     routes = map(_drawing_array(root["routes"], "routes")) do value
-        table = _drawing_map(value, ["identity", "view", "layer", "semantic_connection", "points", "style", "provenance"], "drawing route")
-        DrawingRoute(_parse_drawing_identity(table["identity"]), ProjectId(_drawing_string(table["view"], "view id")), ProjectId(_drawing_string(table["layer"], "layer id")), _parse_drawing_coordinate.(_drawing_array(table["points"], "route points")), provenance(table["provenance"]); semantic_connection = optional_id(table["semantic_connection"], "connection id"), style = optional_id(table["style"], "style id"))
+        fields = ["identity", "view", "layer", "semantic_connection", "points", "style", "provenance"]
+        value isa AbstractDict && haskey(value, "automatic_elbow") && push!(fields, "automatic_elbow")
+        table = _drawing_map(value, fields, "drawing route")
+        DrawingRoute(_parse_drawing_identity(table["identity"]),
+            ProjectId(_drawing_string(table["view"], "view id")),
+            ProjectId(_drawing_string(table["layer"], "layer id")),
+            _parse_drawing_coordinate.(_drawing_array(table["points"], "route points")),
+            provenance(table["provenance"]);
+            semantic_connection = optional_id(table["semantic_connection"], "connection id"),
+            style = optional_id(table["style"], "style id"),
+            automatic_elbow = _drawing_bool(get(table, "automatic_elbow", false), "automatic elbow"))
     end
     labels = map(_drawing_array(root["labels"], "labels")) do value
         table = _drawing_map(value, ["identity", "view", "layer", "anchor", "text", "style", "bound_owner", "bound_field", "provenance"], "drawing label")

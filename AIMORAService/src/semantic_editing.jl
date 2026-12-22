@@ -3,6 +3,7 @@ Base.@kwdef struct SemanticEditProvider
     commit::Function
     describe::Union{Nothing,Function} = nothing
     save::Union{Nothing,Function} = nothing
+    preview_calculation::Union{Nothing,Function} = nothing
     run_study::Union{Nothing,Function} = nothing
     describe_sheets::Union{Nothing,Function} = nothing
 end
@@ -96,9 +97,14 @@ end
 const _SEMANTIC_EDIT_OPERATIONS = Set([
     "equipment.place",
     "study.edit_demand",
+    "study.switch_link",
+    "calculator.apply_length",
+    "calculator.record_series",
     "conductor.connect",
     "busbar.convert",
     "busbar.add_taps",
+    "busbar.move_tap",
+    "busbar.remove_tap",
     "junction.update",
     "projection.edit",
     "route.edit",

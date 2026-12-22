@@ -40,6 +40,15 @@ function _drafting_point_on_segment(point, first, last)
     return within(point.x, first.x, last.x) && within(point.y, first.y, last.y)
 end
 
+function _drafting_segments_contact(a, b, c, d)
+    first_side, second_side = _drafting_orientation(a, b, c), _drafting_orientation(a, b, d)
+    third_side, fourth_side = _drafting_orientation(c, d, a), _drafting_orientation(c, d, b)
+    crossing = first_side * second_side < 0 && third_side * fourth_side < 0
+    touching = _drafting_point_on_segment(c, a, b) || _drafting_point_on_segment(d, a, b) ||
+        _drafting_point_on_segment(a, c, d) || _drafting_point_on_segment(b, c, d)
+    return crossing || touching
+end
+
 """Measure the unsigned exact area of a simple polygon, rejecting crossings and ambiguous boundaries."""
 function measure_drafting_area(input::AbstractVector{DrawingCoordinate})
     3 <= length(input) <= 1001 || _semantic_fail(:invalid_area_polygon, "area requires three to 1000 vertices plus optional closure")
@@ -53,12 +62,7 @@ function measure_drafting_area(input::AbstractVector{DrawingCoordinate})
         for other in (index + 1):count
             (other == index + 1 || (index == 1 && other == count)) && continue
             c, d = points[other], points[mod1(other + 1, count)]
-            first_side, second_side = _drafting_orientation(a, b, c), _drafting_orientation(a, b, d)
-            third_side, fourth_side = _drafting_orientation(c, d, a), _drafting_orientation(c, d, b)
-            crossing = first_side * second_side < 0 && third_side * fourth_side < 0
-            touching = _drafting_point_on_segment(c, a, b) || _drafting_point_on_segment(d, a, b) ||
-                _drafting_point_on_segment(a, c, d) || _drafting_point_on_segment(b, c, d)
-            (crossing || touching) && _semantic_fail(:self_intersecting_area, "area polygon must not cross, touch or overlap itself")
+            _drafting_segments_contact(a, b, c, d) && _semantic_fail(:self_intersecting_area, "area polygon must not cross, touch or overlap itself")
         end
     end
     twice_area = parse_exact_decimal("0")

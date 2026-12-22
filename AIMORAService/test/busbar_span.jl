@@ -257,6 +257,224 @@ end
         @test all(r -> r in project.drawings.routes,original.drawings.routes)
         @test only(c.node.value for c in project.graphs.physical_connections if c.port.value == incoming) == node
         @test !any(c -> c.port.value == owner * ".outgoing",project.graphs.physical_connections)
+        board(s=scene()) = only(i for i in s["items"] if i["owner_id"] == line)
+        @test board()["can_extend_board"]
+        @test board()["points"] == [[57,223],[593,223]]
+        extend = Dict{String,Any}("extend_board"=>true)
+        function refused(points, attrs)
+            old = send("project.describe",Dict("project_id"=>pid))
+            @test_throws ServiceError edit("busbar.add_taps",[line],points;attrs)
+            @test send("project.describe",Dict("project_id"=>pid)) == old
+        end
+        refused([[45,223]],Dict())
+        refused([[605,223]],Dict("extend_board"=>1))
+        refused([[45,224]],extend)
+        refused([[633,223]],extend) # The graphic rail is not a tap.
+        refused([[605,223],[140,223]],extend)
+        for stroke in ([[600,223],[620,223]], [[595,223],[595,240]], [[604,215],[606,231]])
+            edit("draw.line",String[],stroke)
+            refused([[605,223]],extend)
+            @test edit("edit.undo")["drawing_scene"] == saved
+        end
+        # The rail at X=633 can cross the interior without becoming a tap.
+        edit("busbar.add_taps",[line],[[640,223]];attrs=extend)
+        @test board()["points"] == [[57,223],[640,223]]
+        @test only(i["points"] for i in scene()["items"] if i["owner_id"] == "line.panel.rail") ==
+            [[633,75],[633,530]]
+        @test !any(t->t["point"]==[633,223],taps())
+        for flag in (false,true)
+            refused([[633,223]],Dict("extend_board"=>flag))
+        end
+        @test edit("edit.undo")["drawing_scene"] == saved
+        zero = Dict{String,Any}("first_x"=>"-0","count"=>1,"spacing"=>"0","extend_board"=>true)
+        edit("busbar.add_taps",[line];attrs=zero)
+        @test signbit(board()["points"][1][1])
+        refused([],merge(zero,Dict("first_x"=>"0")))
+        @test length(taps()) == 8
+        @test edit("edit.undo")["drawing_scene"] == saved
+        for (x,expected) in ((45,[[45,223],[593,223]]),(605,[[57,223],[605,223]]))
+            edit("busbar.add_taps",[line],[[x,223]];attrs=extend)
+            @test board()["points"] == expected
+            @test edit("edit.undo")["drawing_scene"] == saved
+        end
+        edit("modify.reverse_path",[line])
+        @test board()["points"] == [[593,223],[57,223]]
+        edit("busbar.add_taps",[line],[[605,223],[45,223]];attrs=extend)
+        @test board()["points"] == [[605,223],[45,223]]
+        reversed = scene()
+        edit("edit.undo")
+        @test edit("edit.redo")["drawing_scene"] == reversed
+        edit("edit.undo")
+        @test board()["points"] == [[593,223],[57,223]]
+        @test edit("edit.undo")["drawing_scene"] == saved
+        expansion = Dict("first_x"=>"45","count"=>2,"spacing"=>"560","extend_board"=>true)
+        renew = merge(extend,Dict("replace_unused"=>true))
+        edit("busbar.add_taps",[line],[[45,223],[280,223],[605,223]];attrs=renew)
+        @test all(t -> t in taps(), taps(saved))
+        @test board()["points"] == [[45,223],[605,223]]
+        @test edit("edit.undo")["drawing_scene"] == saved
+        edit("busbar.add_taps",[line];attrs=merge(expansion,renew))
+        @test sort([t["point"][1] for t in taps() if t["open"]]) == [45,605]
+        @test all(t -> t["open"] || t in taps(), taps(saved))
+        @test edit("edit.undo")["drawing_scene"] == saved
+        @test edit("busbar.add_taps",[line];attrs=expansion)["invalidations"] == ["views"]
+        @test board()["points"] == [[45,223],[605,223]]
+        @test all(t->t in taps(),taps(saved))
+        @test all(t->t["id"]==node,taps())
+        @test sort([t["point"][1] for t in taps() if t["open"]]) == [45,280,605]
+        extended = scene()
+        @test edit("edit.undo")["drawing_scene"] == saved
+        @test edit("edit.redo")["drawing_scene"] == extended
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == extended
+        pages = send("project.describe",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+            "sheet_range"=>Dict("first"=>1,"last"=>2)))["pages"]
+        @test board(only(last(pages)["scene"]["paper"]["viewports"])["model"])["points"] == [[45,223],[605,223]]
+        after = open_project(path).value.project
+        @test after.graphs.physical_connections == project.graphs.physical_connections
+        @test after.drawings.routes == project.drawings.routes
+        @test after.drawings.labels == project.drawings.labels
+        @test after.asset_library == project.asset_library
+        @test all(p->p in after.drawings.projections,project.drawings.projections)
+
+        contacts(s=scene()) = Dict(i["projection_id"] => i for i in s["symbol_instances"]
+            if get(i,"bus_section","") == line)
+        tap_at(x) = only(id for (id,i) in contacts() if only(i["electrical_ports"])["point"] == [x,223])
+        target = tap_at(280)
+        wired = tap_at(140)
+        @test contacts()[target]["movable_tap_x"] == "280"
+        @test !haskey(contacts()[wired],"movable_tap_x")
+        function reject_move(id,x; revision=stage["revision"], extra=Dict())
+            before = send("project.describe",Dict("project_id"=>pid))
+            @test_throws ServiceError send("semantic.commit",Dict("project_id"=>pid,
+                "base_revision"=>revision,"transaction_id"=>string(gensym(:move)),
+                "operation"=>"busbar.move_tap","semantic_ids"=>[line,id],"points"=>[],
+                "attributes"=>merge(Dict("x"=>x),extra)))
+            @test send("project.describe",Dict("project_id"=>pid)) == before
+        end
+        move_tap(x) = edit("busbar.move_tap",[line,target];attrs=Dict("x"=>x))
+        reject_move(wired,"260")
+        reject_move(lead,"260")
+        for x in ("44","606","45","140","280.0","",280)
+            reject_move(target,x)
+        end
+        reject_move(target,"260";extra=Dict("extend_board"=>true))
+        for stroke in ([[250,200],[250,240]], [[245,223],[251,223]])
+            edit("draw.line",String[],stroke)
+            reject_move(target,"250")
+            @test edit("edit.undo")["drawing_scene"] == extended
+        end
+        edit("draw.line",String[],[[280,200],[280,240]])
+        reject_move(target,"260")
+        @test edit("edit.undo")["drawing_scene"] == extended
+        edit("busbar.add_taps",[line],[[640,223]];attrs=extend)
+        reject_move(target,"633")
+        @test edit("edit.undo")["drawing_scene"] == extended
+        edit("busbar.add_taps",[line];attrs=zero)
+        reject_move(target,"0")
+        reject_move(target,"-0")
+        reject_move(tap_at(0),"0")
+        @test edit("edit.undo")["drawing_scene"] == extended
+        old_revision = stage["revision"]
+        @test move_tap("260.125")["invalidations"] == ["views"]
+        @test tap_at(260.125) == target
+        @test contacts()[target]["movable_tap_x"] == "260.125"
+        @test board() == board(extended)
+        @test all(id == target || contacts()[id] == i for (id,i) in contacts(extended))
+        moved = scene()
+        reject_move(target,"250";revision=old_revision)
+        @test edit("edit.undo")["drawing_scene"] == extended
+        @test edit("edit.redo")["drawing_scene"] == moved
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == moved
+        final = open_project(path).value.project
+        @test final.graphs == after.graphs
+        @test final.drawings.routes == after.drawings.routes
+        @test final.drawings.labels == after.drawings.labels
+        @test final.drawings.entities == after.drawings.entities
+        @test final.asset_library == after.asset_library
+        prior_tap = drawing_record(after.drawings,ProjectId(target))
+        new_tap = drawing_record(final.drawings,ProjectId(target))
+        @test new_tap.semantic_projection == prior_tap.semantic_projection
+        @test_throws SemanticValidationError AIMORAProject._apply_patch(after,ReplaceDrawingRecordPatch(new_tap))
+        for (locked_id,code) in ((prior_tap.identity.id,:locked_section_tap),(prior_tap.bus_section,:locked_section))
+            lock = DrawingLock(ObjectIdentity(ProjectId("user.lock")),locked_id,[DrawingPositionLock],
+                prior_tap.provenance;reason="Reviewed contact position")
+            locked,_ = AIMORAProject._apply_patch(after,AddDrawingRecordPatch(lock))
+            validate_project(locked)
+            try
+                plan_bus_section_tap_move(locked,ProjectId("action.move"),prior_tap.view,
+                    prior_tap.bus_section,prior_tap.identity.id,new_tap.position.x;
+                    terminal_offsets=AIMORAService._drafting_projection_terminal_offsets)
+                @test false
+            catch e
+                @test e isa SemanticValidationError && e.code == code
+            end
+        end
+        @test new_tap.position.x == parse_exact_decimal("260.125")
+        @test all(p.identity.id.value == target || p in final.drawings.projections
+            for p in after.drawings.projections)
+
+        confirmed = Dict("confirmed"=>true)
+        function reject_removal(ids; attrs=confirmed, revision=stage["revision"], points=[])
+            before = send("project.describe",Dict("project_id"=>pid))
+            @test_throws ServiceError send("semantic.commit",Dict("project_id"=>pid,
+                "base_revision"=>revision,"transaction_id"=>string(gensym(:remove)),
+                "operation"=>"busbar.remove_tap","semantic_ids"=>ids,"points"=>points,"attributes"=>attrs))
+            @test send("project.describe",Dict("project_id"=>pid)) == before
+        end
+        selected = [line,target]
+        @test contacts()[target]["can_remove_tap"]
+        @test !haskey(contacts()[wired],"can_remove_tap")
+        for attrs in (Dict(), Dict("confirmed"=>false), Dict("confirmed"=>1),
+                Dict("confirmed"=>"true"), merge(confirmed,Dict("extend_board"=>true)))
+            reject_removal(selected; attrs)
+        end
+        for ids in ([line], [line,wired], [line,lead], [line,target,wired], [target,line])
+            reject_removal(ids)
+        end
+        reject_removal(selected;points=[[280,223]])
+        prior = stage["revision"]
+        edit("draw.line",String[],[[250,223],[270,223]])
+        reject_removal(selected)
+        @test edit("edit.undo")["drawing_scene"] == moved
+        reject_removal(selected;revision=prior)
+        @test edit("busbar.remove_tap",selected;attrs=confirmed)["invalidations"] == ["views"]
+        removed = scene()
+        @test board() == board(moved)
+        @test contacts() == filter(kv -> first(kv) != target, contacts(moved))
+        reject_removal(selected)
+        @test edit("edit.undo")["drawing_scene"] == moved
+        @test edit("edit.redo")["drawing_scene"] == removed
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == removed
+        remaining = open_project(path).value.project
+        @test remaining.graphs.nodes == final.graphs.nodes
+        @test remaining.graphs.ports == final.graphs.ports
+        @test remaining.graphs.physical_connections == final.graphs.physical_connections
+        @test collect(remaining.graphs.view_projections) == [v for v in final.graphs.view_projections
+            if v.identity.id != new_tap.semantic_projection]
+        @test collect(remaining.drawings.projections) == [p for p in final.drawings.projections
+            if p.identity.id != new_tap.identity.id]
+        @test remaining.drawings.routes == final.drawings.routes
+        @test remaining.drawings.labels == final.drawings.labels
+        @test remaining.drawings.entities == final.drawings.entities
+        @test remaining.asset_library == final.asset_library
     end
 end
 end

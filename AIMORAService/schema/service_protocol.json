@@ -112,6 +112,24 @@
       "response": "control"
     },
     {
+      "id": "calculator.cable_draft",
+      "cpp_name": "CalculatorCableDraft",
+      "capability": "calculator.cable_draft",
+      "response": "control"
+    },
+    {
+      "id": "calculator.load_draft",
+      "cpp_name": "CalculatorLoadDraft",
+      "capability": "calculator.load_draft",
+      "response": "control"
+    },
+    {
+      "id": "calculator.preview",
+      "cpp_name": "CalculatorPreview",
+      "capability": "calculator.branch",
+      "response": "control"
+    },
+    {
       "id": "study.run",
       "cpp_name": "StudyRun",
       "capability": "study.transient",

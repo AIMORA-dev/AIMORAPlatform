@@ -624,6 +624,7 @@ struct DrawingRoute
     points::CanonicalList{DrawingCoordinate}
     style::Union{Nothing,ProjectId}
     provenance::ProvenanceSource
+    automatic_elbow::Bool
 
     function DrawingRoute(
         identity::ObjectIdentity,
@@ -633,10 +634,19 @@ struct DrawingRoute
         provenance::ProvenanceSource;
         semantic_connection::Union{Nothing,ProjectId} = nothing,
         style::Union{Nothing,ProjectId} = nothing,
+        automatic_elbow::Bool = false,
     )
         copied = collect(points)
         length(copied) >= 2 ||
             _semantic_fail(:invalid_route_geometry, "drawing route requires at least two points")
+        if automatic_elbow
+            !isnothing(semantic_connection) && length(copied) >= 3 ||
+                _semantic_fail(:invalid_route_geometry, "An automatic elbow requires an attached lead.")
+            a, b, c = copied[1:3]
+            a.x != c.x && a.y != c.y &&
+                ((a.x == b.x && b.y == c.y) || (a.y == b.y && b.x == c.x)) ||
+                _semantic_fail(:invalid_route_geometry, "Expected an orthogonal terminal elbow.")
+        end
         return new(
             identity,
             view,
@@ -645,6 +655,7 @@ struct DrawingRoute
             CanonicalList{DrawingCoordinate}(copied),
             style,
             provenance,
+            automatic_elbow,
         )
     end
 end
@@ -655,6 +666,7 @@ Base.:(==)(left::DrawingRoute, right::DrawingRoute) =
     left.layer == right.layer &&
     left.semantic_connection == right.semantic_connection &&
     left.points == right.points &&
+    left.automatic_elbow == right.automatic_elbow &&
     left.style == right.style &&
     left.provenance == right.provenance
 

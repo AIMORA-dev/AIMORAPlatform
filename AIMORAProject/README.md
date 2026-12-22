@@ -6,6 +6,12 @@ The current semantic layer provides immutable project/global IDs, namespaces, ty
 
 Run `julia --project=. examples/canonical_primitives.jl` for primitive construction, `julia --project=. examples/transactional_project.jl` for revisions and transactions, `julia --project=. examples/project_authoring.jl` for equivalent Julia/YAML/table views, `julia --project=. examples/semantic_graphs.jl` for typed topology, `julia --project=. examples/canonical_assets.jl` for shared physical assets and study realizations, `julia --project=. examples/reusable_subsystem.jl` for deterministic hierarchy expansion, `julia --project=. examples/control_network.jl` for an inert sampled controller with explicit held state, `julia --project=. examples/event_scenario.jl` for exact event declarations and immutable scenario resolution, or `julia --project=. examples/study_workflow.jl` for a typed study, workflow, bounded sweep, and semantic hashes.
 
+## Moving an attached terminal
+
+Moving a terminal off axis can add an orthogonal bend to its lead. Returning to alignment removes that bend automatically. The editor preserves manually placed bends, including bends in older drawings whose origin is unknown. If both possible approaches would touch or retrace the same lead, move a bend or choose a different terminal position.
+
+Saved routes use the optional `automatic_elbow` field only while a generated bend is present. Older readers that reject unknown route fields cannot open those files. Keep the original file when sharing a drawing with an older installation. Returning the terminal to alignment before saving removes the marker from that route.
+
 ## Licence
 
 This repository's AIMORA-authored content is distributed under the PolyForm Noncommercial License 1.0.0. Research, education, personal study, public-interest noncommercial use, and other purposes permitted by that licence are free; commercial use requires a separate written agreement with Ahmed Elkholy <ahmed_elkholy@f-eng.tanta.edu.eg>. There is no licence key, activation, telemetry, or technical feature restriction. Clearly identified third-party material retains its own terms, and copies received under an earlier licence retain those prior grants.

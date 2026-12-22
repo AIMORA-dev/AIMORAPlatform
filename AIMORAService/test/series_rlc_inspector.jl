@@ -27,6 +27,16 @@ const example = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources", "AIMORAC
             end
             return trace
         end
+        for key in ("study","scenario","representation","fidelity","initialization_fingerprint")
+            err = try
+                send("study.run",Dict("project_id"=>pid,"base_revision"=>initial["revision"],key=>"unsupported"))
+                nothing
+            catch e
+                e isa ServiceError || rethrow()
+                e
+            end
+            @test err isa ServiceError && err.code == "STUDY_REJECTED"
+        end
         baseline = retain("baseline", solve(initial["revision"]))
         csv = joinpath(example, "outputs", "classic_case0001_series_rlc_step_timeseries.csv")
         reference = [parse.(Float64, split(line, ',')) for line in readlines(csv)[2:end]]
