@@ -7,14 +7,15 @@
 # compiler flag changes.
 
 using FileWatching.Pidfile: mkpidlock
-using SHA
+import SHA
 using TOML
 using UUIDs
 
 const SERVICE_PKG_NAME = "AIMORAService"
 const SERVICE_PKG_UUID = UUID("54bbdfc6-6134-4d5a-90dd-4d1a26642ec2")
 const PKG_STDLIB_UUID = UUID("44cfe95a-1eb2-52ea-b672-e2afdf69b78f")
-const PROVISION_SCHEMA_VERSION = "aimora-service-provision-v1"
+const PROVISION_SCHEMA_VERSION = "aimora-service-provision-v2"
+const _FINGERPRINT_DATA_EXTENSIONS = (".jl", ".toml", ".json", ".yaml", ".yml", ".svg")
 
 function _usage()
     return """
@@ -73,13 +74,13 @@ function _update_package_tree_hash!(ctx::SHA.SHA2_256_CTX, label::AbstractString
     _update_file_hash!(ctx, "Project.toml", joinpath(root, "Project.toml"))
     _update_file_hash!(ctx, "Manifest.toml", joinpath(root, "Manifest.toml"))
     rel_files = String[]
-    for subdir in ("src", "ext", "bin")
+    for subdir in ("src", "ext", "bin", "schema", "assets", "data", "templates", "catalog")
         dir_path = joinpath(root, subdir)
         isdir(dir_path) || continue
         for (walk_root, subdirs, names) in walkdir(dir_path)
             filter!(d -> d != ".git", subdirs)
             for name in names
-                endswith(name, ".jl") || continue
+                any(ext -> endswith(name, ext), _FINGERPRINT_DATA_EXTENSIONS) || continue
                 push!(rel_files, relpath(joinpath(walk_root, name), root))
             end
         end
@@ -157,8 +158,9 @@ end
 function _stamp_path(project_file::AbstractString)
     depot = isempty(DEPOT_PATH) ? joinpath(homedir(), ".julia") : first(DEPOT_PATH)
     version_dir = "v$(VERSION.major).$(VERSION.minor)"
-    env_hash = bytes2hex(sha256(realpath(project_file)))[1:16]
-    return joinpath(depot, "compiled", version_dir, "aimora_service_provision_$(env_hash).stamp")
+    patch_tag = replace(string(VERSION), r"[^0-9A-Za-z._-]" => "_")
+    env_hash = bytes2hex(SHA.sha256(realpath(project_file)))[1:16]
+    return joinpath(depot, "compiled", version_dir, "aimora_service_provision_v$(patch_tag)_$(env_hash).stamp")
 end
 
 function _cache_is_valid(stamp_file::AbstractString, fingerprint::AbstractString)
@@ -191,6 +193,20 @@ function _write_stamp_atomically(stamp_file::AbstractString, fingerprint::Abstra
     return nothing
 end
 
+function _with_lock_heartbeat(f::Function, lock_file::AbstractString; interval_s::Float64 = 30.0)
+    timer = Timer(interval_s; interval = interval_s) do _
+        try
+            isfile(lock_file) && touch(lock_file)
+        catch
+        end
+    end
+    try
+        return f()
+    finally
+        close(timer)
+    end
+end
+
 function main(args::Vector{String} = copy(ARGS))
     parsed = _parse_args(args)
     parsed === nothing && return 2
@@ -221,37 +237,39 @@ function main(args::Vector{String} = copy(ARGS))
     mkpath(dirname(stamp_file))
     lock_file = stamp_file * ".lock"
     return mkpidlock(lock_file; stale_age = 900.0) do
-        # Re-check after acquiring the lock so concurrent launches reuse a just-completed build.
-        if !parsed.force && _cache_is_valid(stamp_file, fingerprint)
+        return _with_lock_heartbeat(lock_file) do
+            # Re-check after acquiring the lock so concurrent launches reuse a just-completed build.
+            if !parsed.force && _cache_is_valid(stamp_file, fingerprint)
+                elapsed_ms = round(Int, (time_ns() - t0_ns) / 1.0e6)
+                println(stdout, "AIMORA_SERVICE_PROVISION_READY\tcached_after_wait\t", fingerprint, "\t", elapsed_ms)
+                flush(stdout)
+                return 0
+            end
+
+            println(stdout, "AIMORA_SERVICE_PROVISION_START\t", fingerprint)
+            flush(stdout)
+
+            if !haskey(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
+                bounded_tasks = clamp(Sys.CPU_THREADS ÷ 2, 1, 4)
+                ENV["JULIA_NUM_PRECOMPILE_TASKS"] = string(bounded_tasks)
+            end
+            try
+                pkg_mod = Base.require(Base.PkgId(PKG_STDLIB_UUID, "Pkg"))
+                Base.invokelatest(pkg_mod.precompile; strict = true, io = stderr)
+                Base.require(Base.PkgId(SERVICE_PKG_UUID, SERVICE_PKG_NAME))
+                _write_stamp_atomically(stamp_file, fingerprint)
+            catch err
+                println(stderr, "AIMORA_SERVICE_PROVISION_ERROR\tPRECOMPILE_FAILED\t", typeof(err))
+                showerror(stderr, err, catch_backtrace())
+                println(stderr)
+                flush(stderr)
+                return 1
+            end
             elapsed_ms = round(Int, (time_ns() - t0_ns) / 1.0e6)
-            println(stdout, "AIMORA_SERVICE_PROVISION_READY\tcached_after_wait\t", fingerprint, "\t", elapsed_ms)
+            println(stdout, "AIMORA_SERVICE_PROVISION_READY\tbuilt\t", fingerprint, "\t", elapsed_ms)
             flush(stdout)
             return 0
         end
-
-        println(stdout, "AIMORA_SERVICE_PROVISION_START\t", fingerprint)
-        flush(stdout)
-
-        if !haskey(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
-            bounded_tasks = clamp(Sys.CPU_THREADS ÷ 2, 1, 4)
-            ENV["JULIA_NUM_PRECOMPILE_TASKS"] = string(bounded_tasks)
-        end
-        try
-            pkg_mod = Base.require(Base.PkgId(PKG_STDLIB_UUID, "Pkg"))
-            Base.invokelatest(pkg_mod.precompile; strict = true, io = stderr)
-            Base.require(Base.PkgId(SERVICE_PKG_UUID, SERVICE_PKG_NAME))
-            _write_stamp_atomically(stamp_file, fingerprint)
-        catch err
-            println(stderr, "AIMORA_SERVICE_PROVISION_ERROR\tPRECOMPILE_FAILED\t", typeof(err))
-            showerror(stderr, err, catch_backtrace())
-            println(stderr)
-            flush(stderr)
-            return 1
-        end
-        elapsed_ms = round(Int, (time_ns() - t0_ns) / 1.0e6)
-        println(stdout, "AIMORA_SERVICE_PROVISION_READY\tbuilt\t", fingerprint, "\t", elapsed_ms)
-        flush(stdout)
-        return 0
     end
 end
 

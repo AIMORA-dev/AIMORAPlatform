@@ -38,8 +38,9 @@ using Test
 
         # 3. Stale/missing cache despite a matching stamp file must STILL require provisioning!
         version_dir = "v$(VERSION.major).$(VERSION.minor)"
+        patch_tag = replace(string(VERSION), r"[^0-9A-Za-z._-]" => "_")
         env_hash = bytes2hex(sha256(realpath(joinpath(service_root, "Project.toml"))))[1:16]
-        stamp_file = joinpath(fresh_depot, "compiled", version_dir, "aimora_service_provision_$(env_hash).stamp")
+        stamp_file = joinpath(fresh_depot, "compiled", version_dir, "aimora_service_provision_v$(patch_tag)_$(env_hash).stamp")
         mkpath(dirname(stamp_file))
         write(stamp_file, fingerprint * "\n")
 
@@ -86,8 +87,9 @@ using Test
     # 5. Concurrent provisioning serializes on the per-project pidlock without corrupting the stamp
     active_depot = first(DEPOT_PATH)
     version_dir = "v$(VERSION.major).$(VERSION.minor)"
+    patch_tag = replace(string(VERSION), r"[^0-9A-Za-z._-]" => "_")
     env_hash = bytes2hex(sha256(realpath(joinpath(service_root, "Project.toml"))))[1:16]
-    stamp_file = joinpath(active_depot, "compiled", version_dir, "aimora_service_provision_$(env_hash).stamp")
+    stamp_file = joinpath(active_depot, "compiled", version_dir, "aimora_service_provision_v$(patch_tag)_$(env_hash).stamp")
     lock_file = stamp_file * ".lock"
     pkgid = Base.PkgId(Base.UUID("54bbdfc6-6134-4d5a-90dd-4d1a26642ec2"), "AIMORAService")
     if isdefined(Base, :isprecompiled) && !isempty(Base.find_all_in_cache_path(pkgid)) && Base.isprecompiled(pkgid)
