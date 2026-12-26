@@ -257,3 +257,128 @@ function _equipment_preview!(row, symbol_id; contact_state = nothing)
     end
     return row
 end
+
+function _supports_open_bay(project, view_id)
+    return !_is_balanced_feeder(project) && !_is_conductor_feeder(project) &&
+        _three_phase_drawing(project, AIMORAProject.drawing_record(project.drawings, view_id))
+end
+
+# Reserve the vertical way through the outgoing pin, including the OPEN caption.
+# Check all layers, even hidden conductors. Only the chosen contact may touch.
+function _check_bay_space(session, line, tap, outgoing, working, drawing)
+    p = AIMORAProject
+    project = session.revision.project
+    x, y = p._section_point(tap.position)
+    scene = _drafting_scene(working,session.view,session.limits; for_clearance=true)
+    captions = filter(item -> item["kind"] == "text",scene["items"])
+    label = drawing.identity.id.value * ".value_label"
+    caption = only(item for item in captions if item["owner_id"] == label)
+    # Reserve a conservative text envelope, not an exact font measurement.
+    # Compact equipment tags use the default face. Allow wider custom text.
+    function envelope(item)
+        rows = split(item["text"], '\n')
+        size = get(item,"font_point_size",10)
+        width = maximum(rows) do row
+            factor = occursin(r"^(OPEN|Q[0-9]+)$",row) ? 1.1 : 1.5
+            ceil(Int,length(row)*size*factor)
+        end
+        return max(width,get(item,"paragraph_width",0)), ceil(Int,size*(1.6*(length(rows)-1)+0.4))
+    end
+    width, height = envelope(caption)
+    left, right = x - 9, x + 14 + width + 2
+    bottom = max(last(p._section_point(outgoing)) + 5, y + 47 + height)
+    conflict() = throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "The breaker, lead or label would overlap this drawing. Choose a clear tap or place and wire manually."))
+    overlaps(l, t, r, b) = l <= right && left <= r && t <= bottom && y <= b
+    corners = [p.DrawingCoordinate(u,v) for (u,v) in
+        ((left,y),(right,y),(right,bottom),(left,bottom),(left,y))]
+    function check(path)
+        for point in path
+            u, v = p._section_point(point)
+            overlaps(u,v,u,v) && conflict()
+        end
+        for i in 2:length(path), j in 2:length(corners)
+            p._drafting_segments_contact(path[i-1],path[i],corners[j-1],corners[j]) && conflict()
+        end
+    end
+    for route in project.drawings.routes
+        route.view == session.view && check(route.points)
+    end
+    for entity in project.drawings.entities
+        entity.container == session.view && entity.identity.id != line.identity.id || continue
+        if entity.kind.value == "entity.circle"
+            center, edge = p._section_point.(entity.points)
+            u,v = center
+            radius2 = (edge[1]-u)^2 + (edge[2]-v)^2
+            (clamp(u,left,right)-u)^2 + (clamp(v,y,bottom)-v)^2 <= radius2 && conflict()
+            continue
+        end
+        entity.kind.value in ("entity.line","entity.polyline") || conflict()
+        check(entity.points)
+    end
+    for other in project.drawings.projections
+        other.view == session.view && other.identity.id != tap.identity.id || continue
+        u, v = p._section_point(other.position)
+        if isempty(other.terminal_bindings)
+            overlaps(u-5,v-5,u+5,v+5) && conflict()
+        else
+            symbol = _DRAFTING_SYMBOL_LIBRARY.symbols[first(other.terminal_bindings).symbol]
+            box = AIMORASymbols.symbol_projection_bounds(symbol;
+                rotation_degrees = p._section_axis(other.rotation_degrees), scale = p._section_axis(other.scale))
+            overlaps(u+box.minimum.x.value,v+box.minimum.y.value,
+                u+box.maximum.x.value,v+box.maximum.y.value) && conflict()
+            offsets = _drafting_projection_terminal_offsets(project, other)
+            for offset in values(offsets)
+                check([_drafting_terminal_anchor(other,offset)])
+            end
+        end
+    end
+    # Caption layout is presentation only. Connectivity uses the exact anchors above.
+    for item in captions
+        item === caption && continue
+        u,v = first(item["points"])
+        w,h = envelope(item)
+        overlaps(u-2,v-1.5*get(item,"font_point_size",10),u+w+2,v+h) && conflict()
+    end
+end
+
+function _open_bay_plan(session, action, board_id, tap_id)
+    p = AIMORAProject
+    current = session.revision.project
+    _supports_open_bay(current, session.view) || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
+        "Start an open bay only on a three-phase drawing outside a feeder study."))
+    line, tap = p._editable_section_tap(current,session.view,board_id,tap_id)
+    count(t -> t.semantic_projection == tap.semantic_projection, current.drawings.projections) == 1 &&
+        !any(lock -> lock.owner == tap.layer, current.drawings.locks) ||
+        throw(ServiceError("SEMANTIC_EDIT_REJECTED","Choose a unique tap on an unlocked layer."))
+    p._section_with_taps(current,line,[tap.position],_drafting_projection_terminal_offsets;
+        extend_board=false,replace_unused=false,moving=tap_id)
+    model = _EQUIPMENT_MODELS["breaker.open"]
+    entry = model["catalog"]
+    attrs = Dict{String,Any}("catalog_id"=>entry, "model_id"=>model["id"],
+        "model_version"=>model["version"], "rotation"=>90)
+    request = Dict("semantic_ids"=>[entry], "attributes"=>attrs)
+    # Match the spacing of the existing LP-2 outgoing ways.
+    x, y = p._section_point(tap.position)
+    placement = _drafting_equipment_placement(session,action,request,[p.DrawingCoordinate(x,y+43)])
+    working = current
+    for command in placement.commands
+        working, _ = p._apply_command(working,command)
+    end
+    drawing = only(c.patch.record for c in placement.commands if c.patch isa p.AddDrawingRecordPatch &&
+        c.patch.record isa p.DrawingProjection)
+    offsets = _drafting_projection_terminal_offsets(working,drawing)
+    terminal(role) = only(b.terminal for b in drawing.terminal_bindings if b.visual_port == role)
+    incoming = terminal("incoming")
+    pin = _drafting_terminal_anchor(drawing,offsets[incoming])
+    outgoing = _drafting_terminal_anchor(drawing,offsets[terminal("outgoing")])
+    ix, iy = p._section_point(pin)
+    ox, oy = p._section_point(outgoing)
+    ix == x == ox && y < iy < oy || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "The registered breaker terminals do not align below this tap."))
+    _check_bay_space(session,line,tap,outgoing,working,drawing)
+    node = only(v.semantic_owner for v in current.graphs.view_projections if v.identity.id == tap.semantic_projection)
+    lead = _drafting_direct_conductor_plan(session,action,[node,incoming],[tap.position,pin]; project=working)
+    return p._semantic_sld_plan(current,vcat(collect(placement.commands),collect(lead.commands));
+        physical_topology_changed=true)
+end

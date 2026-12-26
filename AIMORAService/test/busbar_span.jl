@@ -475,6 +475,119 @@ end
         @test remaining.drawings.labels == final.drawings.labels
         @test remaining.drawings.entities == final.drawings.entities
         @test remaining.asset_library == final.asset_library
+
+        # A way is one edit. Only the incoming terminal joins the existing node.
+        edit("busbar.add_taps",[line],[[280,223]])
+        bay = tap_at(280)
+        ids = [line,bay]
+        @test contacts()[bay]["can_start_bay"]
+        @test !haskey(contacts()[wired],"can_start_bay")
+        session = state.semantic_edit_providers[pid].commit.session
+        function reject_bay(selection=ids; attrs=confirmed, revision=stage["revision"], points=[])
+            before = session.revision
+            history = session.history
+            stacks = (copy(history.undo),copy(history.redo),history.retained_bytes)
+            @test_throws ServiceError send("semantic.commit",Dict("project_id"=>pid,
+                "base_revision"=>revision,"transaction_id"=>string(gensym(:bay)),
+                "operation"=>"busbar.start_bay","semantic_ids"=>selection,"points"=>points,"attributes"=>attrs))
+            @test session.revision === before
+            @test (history.undo,history.redo,history.retained_bytes) == stacks
+        end
+        for attrs in (Dict(),Dict("confirmed"=>false),Dict("confirmed"=>1),merge(confirmed,Dict("closed"=>true)))
+            reject_bay(; attrs)
+        end
+        for selection in ([line], [line,wired], [line,lead], [line,bay,wired], [bay,line])
+            reject_bay(selection)
+        end
+        reject_bay(;points=[[280,223]])
+        before_bay = scene()
+        previous = stage["revision"]
+        for y in (223,240,266,276)
+            edit("draw.line",String[],[[235,y],[330,y]])
+            reject_bay()
+            @test edit("edit.undo")["drawing_scene"] == before_bay
+        end
+        reject_bay(;revision=previous)
+        base = session.revision
+        tap = drawing_record(base.project.drawings,ProjectId(bay))
+        for id in (tap.identity.id,tap.bus_section)
+            lock = DrawingLock(ObjectIdentity(ProjectId("user.lock")),id,[DrawingPositionLock],
+                tap.provenance;reason="Reviewed contact position")
+            locked,_ = AIMORAProject._apply_patch(base.project,AddDrawingRecordPatch(lock))
+            validate_project(locked)
+            session.revision = AIMORAProject.initial_revision(locked,base.source_hash,
+                AIMORAProject.project_resolved_hash(locked),base.provenance)
+            try
+                reject_bay(;revision=drafting_revision(session))
+            finally
+                session.revision = base
+            end
+        end
+        layer = drawing_record(base.project.drawings,tap.layer)
+        hidden = DrawingLayer(ObjectIdentity(ProjectId("user.hidden")),layer.document,
+            "Hidden notes",tap.provenance;visible=false)
+        with_layer,_ = AIMORAProject._apply_patch(base.project,AddDrawingRecordPatch(hidden))
+        for (layer_id,x,text) in ((hidden.identity.id,295,"Note"),(tap.layer,196,"WWWWWWWWW"))
+            label = DrawingLabel(ObjectIdentity(ProjectId("user.note")),tap.view,layer_id,
+                DrawingCoordinate(x//1,270//1),text,tap.provenance)
+            obstructed,_ = AIMORAProject._apply_patch(with_layer,AddDrawingRecordPatch(label))
+            validate_project(obstructed)
+            session.revision = AIMORAProject.initial_revision(obstructed,base.source_hash,
+                AIMORAProject.project_resolved_hash(obstructed),base.provenance)
+            try
+                reject_bay(;revision=drafting_revision(session))
+            finally
+                session.revision = base
+            end
+        end
+        result = edit("busbar.start_bay",ids;attrs=confirmed)
+        device = result["selected_equipment_id"]
+        added = session.revision
+        joined_scene = scene()
+        reject_bay()
+        function check_bay(s)
+            symbol = only(i for i in s["symbol_instances"] if i["owner_id"] == device)
+            ports = symbol["electrical_ports"]
+            @test length(ports) == 2
+            incoming = only(t for t in ports if t["id"] == device * ".incoming")
+            outgoing = only(t for t in ports if t["id"] == device * ".outgoing")
+            @test !incoming["open"] && outgoing["open"]
+            @test incoming["point"] == [280,256]
+            @test outgoing["point"] == [280,276]
+            @test !only(contacts(s)[bay]["electrical_ports"])["open"]
+            @test any(i -> get(i,"text","") == "Q2\nOPEN",s["items"])
+            @test any(r -> get(r,"electrical_node","") == node &&
+                r["points"] == [incoming["point"],[280,223]],s["items"])
+        end
+        check_bay(joined_scene)
+        @test edit("edit.undo")["drawing_scene"] == before_bay
+        @test session.revision.resolved_hash == base.resolved_hash
+        @test edit("edit.redo")["drawing_scene"] == joined_scene
+        @test session.revision.resolved_hash == added.resolved_hash
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == joined_scene
+        check_bay(scene())
+        persisted = open_project(path).value.project
+        @test persisted.graphs.nodes == base.project.graphs.nodes
+        @test all(p -> p in persisted.drawings.projections,base.project.drawings.projections)
+        @test all(r -> r in persisted.drawings.routes,base.project.drawings.routes)
+        @test persisted.drawings.labels == base.project.drawings.labels
+        @test persisted.drawings.entities == base.project.drawings.entities
+        prior_links = base.project.graphs.physical_connections
+        links = persisted.graphs.physical_connections
+        @test length(links) == length(prior_links)+1 && all(in(links),prior_links)
+        link = only(c for c in links if !(c in prior_links))
+        @test link.port == ProjectId(device * ".incoming") && link.node == ProjectId(node)
+        sheets = send("project.describe",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+            "sheet_range"=>Dict("first"=>1,"last"=>2)))["pages"]
+        plots = [only(p["scene"]["paper"]["viewports"])["model"] for p in sheets]
+        check_bay(last(plots))
+        @test length(plots) == 2 && all(s -> any(i -> get(i,"text","") == "85 m",s["items"]),plots)
     end
 end
 end
