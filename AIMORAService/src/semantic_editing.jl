@@ -94,6 +94,16 @@ function _optional_semantic_attributes(state, parameters::AbstractDict)
     return normalized
 end
 
+const _BOARD_EDIT_OPERATIONS = (
+    "busbar.convert",
+    "busbar.add_taps",
+    "busbar.move_tap",
+    "busbar.remove_tap",
+    "busbar.start_bay",
+    "busbar.add_cable",
+    "busbar.add_load",
+)
+
 const _SEMANTIC_EDIT_OPERATIONS = Set([
     "equipment.place",
     "study.edit_demand",
@@ -101,12 +111,7 @@ const _SEMANTIC_EDIT_OPERATIONS = Set([
     "calculator.apply_length",
     "calculator.record_series",
     "conductor.connect",
-    "busbar.convert",
-    "busbar.add_taps",
-    "busbar.move_tap",
-    "busbar.remove_tap",
-    "busbar.start_bay",
-    "busbar.add_cable",
+    _BOARD_EDIT_OPERATIONS...,
     "junction.update",
     "projection.edit",
     "route.edit",

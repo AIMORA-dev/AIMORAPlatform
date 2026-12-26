@@ -104,7 +104,7 @@ function _equipment_display_name(current, asset)
     return isnothing(field) || !(field.value isa String) ? nothing : field.value
 end
 
-function _drafting_equipment_placement(session::DraftingSession, action, request, points)
+function _drafting_equipment_placement(session::DraftingSession, action, request, points; destination=nothing)
     attrs = request["attributes"]
     entry = _required_string(attrs, "catalog_id"; maximum_bytes = 1024)
     request["semantic_ids"] == [entry] && get(attrs, "assembly", false) isa Bool && length(points) == 1 ||
@@ -156,7 +156,14 @@ function _drafting_equipment_placement(session::DraftingSession, action, request
     if isnothing(existing) || any(field -> field.name == "display_name", current.registry.schemas[existing].fields)
         # A user-editable name survives winding-model changes.
         label = !isnothing(model) && model["family"] == "transformer" ? "Power transformer" : spec.label
+        if !isnothing(destination)
+            label = project._checked_equipment_name(destination)
+            label == spec.label &&
+                throw(ServiceError("INVALID_REQUEST","Give the load a distinct destination name."))
+        end
         push!(fields, project.CanonicalField("display_name", label))
+    elseif !isnothing(destination)
+        throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE","This load schema does not support a destination name."))
     end
     if isnothing(existing)
         declaration = project.SemanticSchema(schema,
@@ -265,7 +272,7 @@ end
 
 # Reserve the vertical way through the outgoing pin, including the OPEN caption.
 # Check all layers, even hidden conductors. Only the chosen contact may touch.
-function _check_bay_space(session, line, tap, outgoing, working, drawing; start=tap.position)
+function _check_bay_space(session, line, tap, outgoing, working, drawing; start=tap.position, load=false)
     p = AIMORAProject
     project = session.revision.project
     x, y = p._section_point(start)
@@ -289,19 +296,28 @@ function _check_bay_space(session, line, tap, outgoing, working, drawing; start=
         return max(width,get(item,"paragraph_width",0)), ceil(Int,size*(1.6*(length(rows)-1)+0.4))
     end
     width, height = envelope(caption)
-    left, right = x - 9, x + 14 + width + 2
-    bottom = max(last(p._section_point(outgoing)) + 5, last(p._section_point(drawing.position)) + 4 + height)
+    if load
+        # The top-fed load caption is below the body. Keep its long lead
+        # distinct from the wider footprint of the load and destination.
+        cy = last(p._section_point(drawing.position))
+        rectangles = [(x-3,y,x+3,cy-10),(x-11,cy-10,x+11,cy+10),
+            (x-20,cy+5,x-16+width,cy+19+height)]
+    else
+        bottom = max(last(p._section_point(outgoing)) + 5, last(p._section_point(drawing.position)) + 4 + height)
+        rectangles = [(x-9,y,x+14+width+2,bottom)]
+    end
     conflict() = throw(ServiceError("SEMANTIC_EDIT_REJECTED",
         "The device, lead or label would overlap this drawing. Choose a clear tap or place and wire manually."))
-    overlaps(l, t, r, b) = l <= right && left <= r && t <= bottom && y <= b
-    corners = [p.DrawingCoordinate(u,v) for (u,v) in
-        ((left,y),(right,y),(right,bottom),(left,bottom),(left,y))]
+    overlaps(l,t,r,b) = any(l <= right && left <= r && t <= bottom && top <= b
+        for (left,top,right,bottom) in rectangles)
+    outlines = [[p.DrawingCoordinate(u,v) for (u,v) in
+        ((l,t),(r,t),(r,b),(l,b),(l,t))] for (l,t,r,b) in rectangles]
     function check(path)
         for point in path
             u, v = p._section_point(point)
             overlaps(u,v,u,v) && conflict()
         end
-        for i in 2:length(path), j in 2:length(corners)
+        for i in 2:length(path), corners in outlines, j in 2:length(corners)
             p._drafting_segments_contact(path[i-1],path[i],corners[j-1],corners[j]) && conflict()
         end
     end
@@ -314,7 +330,7 @@ function _check_bay_space(session, line, tap, outgoing, working, drawing; start=
             center, edge = p._section_point.(entity.points)
             u,v = center
             radius2 = (edge[1]-u)^2 + (edge[2]-v)^2
-            (clamp(u,left,right)-u)^2 + (clamp(v,y,bottom)-v)^2 <= radius2 && conflict()
+            any((clamp(u,l,r)-u)^2 + (clamp(v,t,b)-v)^2 <= radius2 for (l,t,r,b) in rectangles) && conflict()
             continue
         end
         entity.kind.value in ("entity.line","entity.polyline") || conflict()
@@ -344,7 +360,7 @@ function _check_bay_space(session, line, tap, outgoing, working, drawing; start=
         w,h = envelope(item)
         # Only the narrow lead leaves the breaker. Its OPEN label may extend
         # alongside this lead, but must be clear of the new cable caption.
-        if isnothing(line) && u-2 > x+9 && v+h < last(p._section_point(drawing.position))-10
+        if !load && isnothing(line) && u-2 > x+9 && v+h < last(p._section_point(drawing.position))-10
             continue
         end
         overlaps(u-2,v-1.5*get(item,"font_point_size",10),u+w+2,v+h) && conflict()
@@ -392,7 +408,7 @@ function _open_bay_plan(session, action, board_id, tap_id)
         physical_topology_changed=true)
 end
 
-function _bay_cable_source(project,view,id)
+function _bay_cable_source(project,view,id; downstream=nothing)
     p = AIMORAProject
     devices = [d for d in project.drawings.projections if d.view == view && d.identity.id == id]
     length(devices) == 1 || return nothing
@@ -410,8 +426,13 @@ function _bay_cable_source(project,view,id)
     bound && model["id"] == "breaker.open" && isempty(asset.realizations) || return nothing
     incoming,outgoing = _bus_contacts(asset,model)
     links = [c for c in project.graphs.physical_connections if c.port in (incoming,outgoing)]
+    if !isnothing(downstream)
+        downstream.port == outgoing && downstream in links || return nothing
+        filter!(c -> c != downstream,links)
+    end
     length(links) == 1 && only(links).port == incoming || return nothing
     link = only(links)
+    !isnothing(downstream) && downstream.node == link.node && return nothing
     routes = [r for r in project.drawings.routes if r.view == view && r.semantic_connection == link.identity.id]
     length(routes) == 1 || return nothing
     route = only(routes)
@@ -448,13 +469,22 @@ function _bay_cable_plan(session,action,id,metres)
     source = _bay_cable_source(project,session.view,id)
     isnothing(source) && reject()
     (;breaker,outgoing,pin) = source
-    x,y = p._section_point(pin)
     cable = _EQUIPMENT_MODELS["cable.length"]
     entry = cable["catalog"]
     attrs = Dict{String,Any}("catalog_id"=>entry,"model_id"=>cable["id"],"model_version"=>cable["version"],
         "rotation"=>90,"model_inputs"=>Dict("nameplate.length"=>metres))
+    return _extend_bay(session,action,breaker,outgoing,pin,attrs)
+end
+
+function _extend_bay(session,action,source,outgoing,pin,attrs;destination=nothing)
+    p = AIMORAProject
+    project = session.revision.project
+    entry = attrs["catalog_id"]
+    load = !isnothing(destination)
+    x,y = p._section_point(pin)
+    depth = load ? 46 : 43
     placement = _drafting_equipment_placement(session,action,Dict("semantic_ids"=>[entry],"attributes"=>attrs),
-        [p.DrawingCoordinate(x,y+43)])
+        [p.DrawingCoordinate(x,y+depth)];destination)
     working = project
     for cmd in placement.commands
         working,_ = p._apply_command(working,cmd)
@@ -463,13 +493,14 @@ function _bay_cable_plan(session,action,id,metres)
         c.patch.record isa p.DrawingProjection)
     offsets = _drafting_projection_terminal_offsets(working,drawing)
     terminal(role) = only(b.terminal for b in drawing.terminal_bindings if b.visual_port == role)
-    near = terminal("from")
+    near = terminal(load ? "supply" : "from")
     start = _drafting_terminal_anchor(drawing,offsets[near])
-    finish = _drafting_terminal_anchor(drawing,offsets[terminal("to")])
+    finish = load ? drawing.position : _drafting_terminal_anchor(drawing,offsets[terminal("to")])
     sx,sy = p._section_point(start)
     fx,fy = p._section_point(finish)
-    sx == fx == x && y < sy < fy || reject()
-    _check_bay_space(session,nothing,breaker,finish,working,drawing;start=pin)
+    sx == fx == x && y < sy < fy || throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "The registered terminals do not line up below this equipment."))
+    _check_bay_space(session,nothing,source,finish,working,drawing;start=pin,load)
     lead = _drafting_direct_conductor_plan(session,action,[outgoing,near],[pin,start];project=working)
     return p._semantic_sld_plan(project,vcat(collect(placement.commands),collect(lead.commands));
         physical_topology_changed=true)
@@ -477,7 +508,7 @@ end
 
 # The new junction starts the lead commands and is removed last on undo.
 # Validate each retained part against its own input, then commit both together.
-function _bay_cable_replay(project,action,commands,undo)
+function _bay_extension_replay(project,action,commands,undo)
     p = AIMORAProject
     replay = collect(commands)
     boundary = only(i for (i,c) in enumerate(replay) if undo ?
@@ -494,4 +525,79 @@ function _bay_cable_replay(project,action,commands,undo)
     second_part = second_plan(working,action,replay[split_at+1:end])
     return p._semantic_sld_plan(project,vcat(collect(first_part.commands),collect(second_part.commands));
         physical_topology_changed=true)
+end
+
+# Trace the two explicit links of the cable joint. Geometry confirms the
+# association in this view and never creates a connection at a crossing.
+function _bay_load_source(project,view,id)
+    p = AIMORAProject
+    projections = project.drawings.projections
+    selected = [d for d in projections if d.view == view && d.identity.id == id]
+    length(selected) == 1 || return nothing
+    cable = only(selected)
+    owners = [v.semantic_owner for v in project.graphs.view_projections if v.identity.id == cable.semantic_projection]
+    length(owners) == 1 || return nothing
+    owner = only(owners)
+    assets = [a for a in project.asset_library.assets if a.identity.id == owner]
+    length(assets) == 1 || return nothing
+    asset = only(assets)
+    options = _fixed_port_models(asset)
+    isempty(options) && return nothing
+    model,bound = _fixed_port_model(project,asset,options)
+    bound && model["id"] == "cable.length" && isempty(asset.realizations) || return nothing
+    from,to = _bus_contacts(asset,model)
+    links = project.graphs.physical_connections
+    used = [c for c in links if c.port in (from,to)]
+    length(used) == 1 && only(used).port == from || return nothing
+    near = only(used)
+    peers = [c for c in links if c.node == near.node && c != near]
+    length(peers) == 1 || return nothing
+    peer = only(peers)
+    visible = Set(l.identity.id for l in project.drawings.layers if l.visible)
+    locks = Set(lock.owner for lock in project.drawings.locks)
+    usable(d) = d.layer in visible && !(d.layer in locks || d.identity.id in locks)
+    usable(cable) && !any(in(locks),(owner,near.node)) || return nothing
+    function source_for(port)
+        matches = [d for d in projections if d.view == view && any(b -> b.terminal == port,d.terminal_bindings)]
+        return length(matches) == 1 ? only(matches) : nothing
+    end
+    for port in (from,to)
+        projection = source_for(port)
+        !isnothing(projection) && projection.identity.id == id || return nothing
+    end
+    upstream = source_for(peer.port)
+    isnothing(upstream) && return nothing
+    board = _bay_cable_source(project,view,upstream.identity.id;downstream=peer)
+    isnothing(board) && return nothing
+    refs = Set(v.identity.id for v in project.graphs.view_projections if v.semantic_owner == near.node)
+    joins = [d for d in projections if d.view == view && d.semantic_projection in refs]
+    length(joins) == 1 && usable(only(joins)) && isnothing(only(joins).bus_section) || return nothing
+    joint = p._section_point(only(joins).position)
+    offsets = _drafting_projection_terminal_offsets(project,cable)
+    supply = _drafting_terminal_anchor(cable,offsets[from])
+    pin = _drafting_terminal_anchor(cable,offsets[to])
+    x,y = p._section_point(supply)
+    tx,ty = p._section_point(pin)
+    x == tx && y < ty || return nothing
+    for (connection,anchor) in ((near,supply),(peer,board.pin))
+        routes = [r for r in project.drawings.routes if r.view == view && r.semantic_connection == connection.identity.id]
+        length(routes) == 1 && usable(only(routes)) || return nothing
+        points = only(routes).points
+        p._section_point(first(points)) == p._section_point(anchor) &&
+            p._section_point(last(points)) == joint || return nothing
+    end
+    return (;outgoing=to,pin,cable)
+end
+
+function _bay_load_plan(session,action,id,destination)
+    project = session.revision.project
+    source = _supports_open_bay(project,session.view) &&
+        !any(lock -> lock.owner == session.layer,project.drawings.locks) ?
+        _bay_load_source(project,session.view,id) : nothing
+    isnothing(source) && throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "Select an unlocked cable with a free destination and a single joint to an open board breaker."))
+    load = _EQUIPMENT_MODELS["load.static"]
+    attrs = Dict{String,Any}("catalog_id"=>load["catalog"],"model_id"=>load["id"],
+        "model_version"=>load["version"],"rotation"=>180)
+    return _extend_bay(session,action,source.cable,source.outgoing,source.pin,attrs;destination)
 end

@@ -242,15 +242,20 @@ function _has_designator(project::CanonicalProject, owner::ProjectId)
     return any(field -> field.name == "name" && field.value isa String, record.fields)
 end
 
+function _checked_equipment_name(text::AbstractString)
+    name = String(text)
+    1 <= ncodeunits(name) <= 64 && strip(name) == name && !any(iscntrl, name) &&
+        !occursin('\\', name) || _semantic_fail(:invalid_designator,
+            "Enter a single plain designator of up to 64 bytes without edge spaces.")
+    return name
+end
+
 function _plan_designator_edit(project::CanonicalProject, action::ProjectId,
     owner::ProjectId, text::AbstractString; display_name::Bool = false)
     asset = canonical_asset(project, owner)
     _has_designator(project, owner) || _semantic_fail(:missing_designator,
         "This equipment has no editable designator.")
-    name = String(text)
-    1 <= ncodeunits(name) <= 64 && strip(name) == name && !any(iscntrl, name) &&
-        !occursin('\\', name) || _semantic_fail(:invalid_designator,
-            "Enter a single plain designator of up to 64 bytes without edge spaces.")
+    name = _checked_equipment_name(text)
     if display_name
         previous = _field_by_name(project_record(project, owner), "display_name")
         !isnothing(previous) && previous.value isa String ||

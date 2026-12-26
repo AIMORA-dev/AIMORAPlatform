@@ -560,6 +560,26 @@ end
                 r["points"] == [incoming["point"],[280,223]],s["items"])
         end
         check_bay(joined_scene)
+        # Keep each attachment independently reversible, including the two
+        # separate joints. The history starts before adding the breaker.
+        projection(s,id) = only(i for i in s["symbol_instances"] if i["owner_id"] == id)["projection_id"]
+        load_attrs = Dict{String,Any}("confirmed"=>true,"destination"=>"Lift")
+        trial = edit("busbar.add_cable",[projection(joined_scene,device)];
+            attrs=Dict("confirmed"=>true,"unit"=>"m","length"=>"12"))
+        cabled = session.revision
+        trial_scene = scene()
+        edit("busbar.add_load",[projection(trial_scene,trial["selected_equipment_id"])];attrs=load_attrs)
+        complete = session.revision
+        complete_scene = scene()
+        for (op,states) in (("edit.undo",((trial_scene,cabled),(joined_scene,added),(before_bay,base))),
+                            ("edit.redo",((joined_scene,added),(trial_scene,cabled),(complete_scene,complete))))
+            for (expected,revision) in states
+                @test edit(op)["drawing_scene"] == expected
+                @test session.revision.resolved_hash == revision.resolved_hash
+            end
+        end
+        @test edit("edit.undo")["drawing_scene"] == trial_scene
+        @test edit("edit.undo")["drawing_scene"] == joined_scene
         @test edit("edit.undo")["drawing_scene"] == before_bay
         @test session.revision.resolved_hash == base.resolved_hash
         @test edit("edit.redo")["drawing_scene"] == joined_scene
@@ -595,31 +615,31 @@ end
         @test source["bay_cable_source"] == "Q2 · outgoing"
         breaker_id = source["projection_id"]
         metres = Dict{String,Any}("confirmed"=>true,"unit"=>"m","length"=>"12")
-        function refuse_cable(;selection=[breaker_id],attrs=metres,revision=stage["revision"],points=[])
+        function refuse_extension(op="busbar.add_cable";selection=[breaker_id],attrs=metres,revision=stage["revision"],points=[])
             before = session.revision
             history = session.history
             stacks = (copy(history.undo),copy(history.redo),history.retained_bytes)
             @test_throws ServiceError send("semantic.commit",Dict("project_id"=>pid,
                 "base_revision"=>revision,"transaction_id"=>string(gensym(:cable)),
-                "operation"=>"busbar.add_cable","semantic_ids"=>selection,"points"=>points,"attributes"=>attrs))
+                "operation"=>op,"semantic_ids"=>selection,"points"=>points,"attributes"=>attrs))
             @test session.revision === before
             @test (history.undo,history.redo,history.retained_bytes) == stacks
         end
         for changes in (Dict("confirmed"=>false),Dict("unit"=>"km"),Dict("length"=>""),Dict("length"=>"0"),
             Dict("length"=>"-12"),Dict("length"=>12),Dict("length"=>"nan"),Dict("rating"=>125))
-            refuse_cable(;attrs=merge(metres,changes))
+            refuse_extension(;attrs=merge(metres,changes))
         end
-        refuse_cable(;attrs=confirmed)
-        refuse_cable(;selection=[breaker_id,breaker_id])
-        refuse_cable(;selection=[bay])
-        refuse_cable(;points=[[280,276]])
+        refuse_extension(;attrs=confirmed)
+        refuse_extension(;selection=[breaker_id,breaker_id])
+        refuse_extension(;selection=[bay])
+        refuse_extension(;points=[[280,276]])
         stale = stage["revision"]
         for y in (276,294,319,329)
             edit("draw.line",String[],[[260,y],[333,y]])
-            refuse_cable()
+            refuse_extension()
             @test edit("edit.undo")["drawing_scene"] == joined_scene
         end
-        refuse_cable(;revision=stale)
+        refuse_extension(;revision=stale)
         before_cable = session.revision
         for id in (ProjectId(breaker_id),tap.identity.id,tap.bus_section)
             lock = DrawingLock(ObjectIdentity(ProjectId("user.lock")),id,[DrawingPositionLock],
@@ -630,7 +650,7 @@ end
                 AIMORAProject.project_resolved_hash(locked),before_cable.provenance)
             try
                 @test isnothing(AIMORAService._bay_cable_source(locked,session.view,ProjectId(breaker_id)))
-                refuse_cable(;revision=drafting_revision(session))
+                refuse_extension(;revision=drafting_revision(session))
             finally
                 session.revision = before_cable
             end
@@ -639,7 +659,7 @@ end
         wired_scene = scene()
         @test !haskey(only(i for i in wired_scene["symbol_instances"] if i["owner_id"] == device),"bay_cable_source")
         wired_hash = session.revision.resolved_hash
-        refuse_cable()
+        refuse_extension()
         @test edit("edit.undo")["drawing_scene"] == joined_scene
         @test session.revision.resolved_hash == before_cable.resolved_hash
         @test edit("edit.redo")["drawing_scene"] == wired_scene
@@ -680,6 +700,106 @@ end
         models = [only(p["scene"]["paper"]["viewports"])["model"] for p in pages]
         check_cable(last(models))
         @test length(models) == 2 && all(s -> any(i -> get(i,"text","") == "85 m",s["items"]),models)
+
+        session = state.semantic_edit_providers[pid].commit.session
+        cable_projection = projection(scene(),cable_id)
+        cable_symbol = only(i for i in scene()["symbol_instances"] if i["owner_id"] == cable_id)
+        @test cable_symbol["bay_load_source"] == only(t["label"] for t in
+            cable_symbol["electrical_ports"] if t["id"] == cable_id*".to")
+        refuse_load(;selection=[cable_projection],attrs=load_attrs,kw...) =
+            refuse_extension("busbar.add_load";selection,attrs,kw...)
+        for changes in (Dict("confirmed"=>false),Dict("destination"=>""),Dict("destination"=>" Lift"),
+                Dict("destination"=>"Lift\nHall"),Dict("destination"=>repeat("W",65)),
+                Dict("destination"=>"Static load"),Dict("destination"=>1),Dict("rating"=>125))
+            refuse_load(;attrs=merge(load_attrs,changes))
+        end
+        refuse_load(;attrs=confirmed)
+        refuse_load(;selection=[breaker_id])
+        refuse_load(;selection=[cable_projection,cable_projection])
+        refuse_load(;points=[[280,329]])
+        stale = stage["revision"]
+        for y in (329,348,365,375,394)
+            edit("draw.line",String[],[[260,y],[333,y]])
+            refuse_load()
+            @test edit("edit.undo")["drawing_scene"] == wired_scene
+        end
+        refuse_load(;revision=stale)
+        saved = session.revision
+        # Hidden annotations still reserve space at the destination.
+        with_layer,_ = AIMORAProject._apply_patch(saved.project,AddDrawingRecordPatch(hidden))
+        label = DrawingLabel(ObjectIdentity(ProjectId("user.note")),tap.view,hidden.identity.id,
+            DrawingCoordinate(285//1,394//1),"Note",tap.provenance)
+        obstructed,_ = AIMORAProject._apply_patch(with_layer,AddDrawingRecordPatch(label))
+        validate_project(obstructed)
+        session.revision = AIMORAProject.initial_revision(obstructed,saved.source_hash,
+            AIMORAProject.project_resolved_hash(obstructed),saved.provenance)
+        try
+            refuse_load(;revision=drafting_revision(session))
+        finally
+            session.revision = saved
+        end
+        upstream = only(r for r in attached.drawings.routes if r.semantic_connection == link.identity.id)
+        for id in (ProjectId(cable_projection),ProjectId(breaker_id),tap.identity.id,
+                tap.bus_section,upstream.identity.id)
+            lock = DrawingLock(ObjectIdentity(ProjectId("user.lock")),id,[DrawingPositionLock],
+                tap.provenance;reason="Reviewed position")
+            locked,_ = AIMORAProject._apply_patch(saved.project,AddDrawingRecordPatch(lock))
+            validate_project(locked)
+            session.revision = AIMORAProject.initial_revision(locked,saved.source_hash,
+                AIMORAProject.project_resolved_hash(locked),saved.provenance)
+            try
+                @test isnothing(AIMORAService._bay_load_source(locked,session.view,ProjectId(cable_projection)))
+                refuse_load(;revision=drafting_revision(session))
+            finally
+                session.revision = saved
+            end
+        end
+        load_id = edit("busbar.add_load",[cable_projection];attrs=load_attrs)["selected_equipment_id"]
+        loaded = session.revision
+        loaded_scene = scene()
+        refuse_load()
+        @test edit("edit.undo")["drawing_scene"] == wired_scene
+        @test session.revision.resolved_hash == saved.resolved_hash
+        @test edit("edit.redo")["drawing_scene"] == loaded_scene
+        @test session.revision.resolved_hash == loaded.resolved_hash
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        send("project.close",Dict("project_id"=>pid))
+        stage = open_saved()
+        pid = stage["project_id"]
+        @test scene() == overview
+        panel()
+        @test scene() == loaded_scene
+        finished = open_project(path).value.project
+        @test AIMORAProject.project_resolved_hash(finished) == loaded.resolved_hash
+        @test all(in(finished.drawings.routes),attached.drawings.routes)
+        @test all(in(finished.drawings.projections),attached.drawings.projections)
+        @test all(in(finished.asset_library.assets),attached.asset_library.assets)
+        @test all(in(finished.graphs.physical_connections),attached.graphs.physical_connections)
+        final_links = [c for c in finished.graphs.physical_connections if !(c in attached.graphs.physical_connections)]
+        @test Set(c.port.value for c in final_links) == Set([cable_id*".to",load_id*".supply"])
+        destination = only(setdiff(collect(finished.graphs.nodes),collect(attached.graphs.nodes)))
+        @test length(final_links) == 2 && all(c -> c.node == destination.identity.id,final_links)
+        @test destination.identity.id ∉ (junction.identity.id,ProjectId(node))
+        load = only(a for a in finished.asset_library.assets if a.identity.id.value == load_id)
+        @test isempty(load.realizations)
+        @test any(v -> string(v.path) == "model.id" && v.value == "load.static",load.common)
+        @test !any(v -> startswith(string(v.path),"nameplate."),load.common)
+        function check_load(s)
+            termination = only(i for i in s["symbol_instances"] if i["owner_id"] == cable_id)
+            @test !haskey(termination,"bay_load_source")
+            @test all(t -> !t["open"],termination["electrical_ports"])
+            demand = only(i for i in s["symbol_instances"] if i["owner_id"] == load_id)
+            pin = only(demand["electrical_ports"])
+            @test !pin["open"] && pin["point"] == [280,365] && pin["id"] == load_id*".supply"
+            @test any(i -> get(i,"text","") == "Q2\nOPEN",s["items"])
+            @test any(i -> endswith(get(i,"text",""),"\nLift"),s["items"])
+        end
+        check_load(scene())
+        sheets = send("project.describe",Dict("project_id"=>pid,"base_revision"=>stage["revision"],
+            "sheet_range"=>Dict("first"=>1,"last"=>2)))["pages"]
+        plots = [only(p["scene"]["paper"]["viewports"])["model"] for p in sheets]
+        check_load(last(plots))
+        @test length(plots) == 2 && all(s -> any(i -> get(i,"text","") == "85 m",s["items"]),plots)
     end
 end
 end

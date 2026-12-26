@@ -948,17 +948,19 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
                 "RESOURCE_TOO_LARGE", "The electrical terminal display budget was exceeded."))
             instance["electrical_ports"] = ports
             if bay_allowed && !for_clearance && !plotting && !isnothing(equipment) &&
-                any(prop -> string(prop.path) == "model.id" && prop.value == "breaker.open",equipment.common)
+                any(prop -> string(prop.path) == "model.id" && prop.value in ("breaker.open","cable.length"),equipment.common)
                 # Reuse the edit predicate. A malformed or locked source must not
                 # prevent the rest of the drawing from opening for repairs.
+                is_cable = symbol.id == "network.cable"
                 source = try
-                    _bay_cable_source(project,view_id,projection.identity.id)
+                    lookup = is_cable ? _bay_load_source : _bay_cable_source
+                    lookup(project,view_id,projection.identity.id)
                 catch err
                     err isa Union{ServiceError,AIMORAProject.SemanticValidationError} || rethrow()
                     nothing
                 end
                 if !isnothing(source)
-                    instance["bay_cable_source"] = only(t["label"] for t in ports if t["id"] == source.outgoing.value)
+                    instance[is_cable ? "bay_load_source" : "bay_cable_source"] = only(t["label"] for t in ports if t["id"] == source.outgoing.value)
                 end
             end
         elseif haskey(semantic_nodes, owner_id)
@@ -1311,7 +1313,7 @@ function _drafting_description(session::DraftingSession; view_id = session.view)
     session.inline_updates && append!(description["edit_operations"], ["sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create"])
     if session.inline_updates && AIMORAProject.drawing_record(project.drawings, session.layer).visible &&
         !isnothing(AIMORAProject.drawing_record(project.drawings, view_id).semantic_view)
-        append!(description["edit_operations"], ["conductor.connect", "busbar.convert", "busbar.add_taps", "busbar.move_tap", "busbar.remove_tap", "busbar.start_bay", "busbar.add_cable"])
+        append!(description["edit_operations"], ["conductor.connect", _BOARD_EDIT_OPERATIONS...])
     end
     append!(description["edit_operations"], sort!(collect(keys(_DRAFTING_LAYOUT_MODES))))
     merge!(description, _drafting_study_description(project; writable = session.inline_updates))
@@ -1579,6 +1581,13 @@ function _drafting_board_plan(session::DraftingSession, action, request, selecti
             "Select the board line and one registered lead ending on it."))
         return AIMORAProject.plan_bus_section_conversion(project, action, session.view, selection...)
     end
+    if operation == "busbar.add_load"
+        attrs = request["attributes"]
+        length(selection) == 1 && isempty(points) && length(attrs) == 2 &&
+            get(attrs,"confirmed",false) === true ||
+            throw(ServiceError("INVALID_REQUEST","Select one bay cable and confirm the load destination."))
+        return _bay_load_plan(session,action,only(selection),_required_string(attrs,"destination";maximum_bytes=64))
+    end
     if operation == "busbar.add_cable"
         attrs = request["attributes"]
         length(selection) == 1 && isempty(points) && length(attrs) == 3 &&
@@ -1653,7 +1662,7 @@ function _drafting_plan(session::DraftingSession, request)
         end
     end
     selection = AIMORAProject.ProjectId.(request["semantic_ids"])
-    operation in ("busbar.convert", "busbar.add_taps", "busbar.move_tap", "busbar.remove_tap", "busbar.start_bay", "busbar.add_cable") &&
+    operation in _BOARD_EDIT_OPERATIONS &&
         return _drafting_board_plan(session, action, request, selection, points)
     if operation in ("sheet.create", "sheet.reorder", "sheet.frame", "sheet.title", "sheet.index", "viewport.create")
         session.inline_updates || throw(ServiceError("SEMANTIC_EDIT_UNAVAILABLE",
@@ -2033,7 +2042,7 @@ function _drafting_plan(session::DraftingSession, request)
             project, action, commands, _drafting_projection_terminal_offsets)
         entry.kind in (:conductor, :board) && return AIMORAProject._plan_direct_conductor_replay(
             project, action, commands; projection_only = entry.kind == :board)
-        entry.kind == :bay_cable && return _bay_cable_replay(project,action,commands,operation == "edit.undo")
+        entry.kind == :bay_extension && return _bay_extension_replay(project,action,commands,operation == "edit.undo")
         entry.kind == :equipment && return AIMORAProject._plan_equipment_placement_replay(project, action, commands)
         if entry.kind == :equipment_model
             replay = [AIMORAProject._semantic_sld_command(action, i, "model_history", c.patch)
@@ -2589,8 +2598,8 @@ function _commit_drafting!(session::DraftingSession, request)
             :board_move
         elseif operation in ("busbar.convert", "busbar.add_taps")
             :board
-        elseif operation == "busbar.add_cable"
-            :bay_cable
+        elseif operation in ("busbar.add_cable","busbar.add_load")
+            :bay_extension
         elseif operation == "conductor.connect"
             :conductor
         elseif operation in ("equipment.place", "busbar.start_bay") || (operation == "modify.erase" && plan isa AIMORAProject.SemanticSldEditPlan)
@@ -2653,7 +2662,7 @@ function _commit_drafting!(session::DraftingSession, request)
         )
         merge!(result, _drafting_study_description(revision.project; writable = session.inline_updates))
         result["equipment"] = _drafting_equipment_rows(revision.project, view_id)
-        if operation in ("equipment.place", "busbar.start_bay", "busbar.add_cable")
+        if operation in ("equipment.place", "busbar.start_bay", "busbar.add_cable", "busbar.add_load")
             result["selected_equipment_id"] = only(c.patch.asset.identity.id.value for c in plan.commands
                 if c.patch isa AIMORAProject.AddAssetPatch)
         elseif operation in ("modify.move","modify.scale","modify.rotate","modify.rotate_quarter","edit.undo","edit.redo")
@@ -2679,7 +2688,7 @@ function _commit_drafting!(session::DraftingSession, request)
                 view_id, current = revision.project)
             view = AIMORAProject.drawing_record(revision.project.drawings, view_id)
             result["edit_operations"] = visible && session.inline_updates && !isnothing(view.semantic_view) ?
-                ["conductor.connect", "busbar.convert", "busbar.add_taps", "busbar.move_tap", "busbar.remove_tap", "busbar.start_bay", "busbar.add_cable"] : String[]
+                ["conductor.connect", _BOARD_EDIT_OPERATIONS...] : String[]
         end
         isnothing(clipboard_json) || (result["clipboard_json"] = clipboard_json)
         _bounded_drafting_response(session, result)
