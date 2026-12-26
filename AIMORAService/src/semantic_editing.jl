@@ -106,6 +106,7 @@ const _SEMANTIC_EDIT_OPERATIONS = Set([
     "busbar.move_tap",
     "busbar.remove_tap",
     "busbar.start_bay",
+    "busbar.add_cable",
     "junction.update",
     "projection.edit",
     "route.edit",

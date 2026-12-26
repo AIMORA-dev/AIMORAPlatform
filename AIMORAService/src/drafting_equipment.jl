@@ -265,10 +265,10 @@ end
 
 # Reserve the vertical way through the outgoing pin, including the OPEN caption.
 # Check all layers, even hidden conductors. Only the chosen contact may touch.
-function _check_bay_space(session, line, tap, outgoing, working, drawing)
+function _check_bay_space(session, line, tap, outgoing, working, drawing; start=tap.position)
     p = AIMORAProject
     project = session.revision.project
-    x, y = p._section_point(tap.position)
+    x, y = p._section_point(start)
     scene = _drafting_scene(working,session.view,session.limits; for_clearance=true)
     captions = filter(item -> item["kind"] == "text",scene["items"])
     label = drawing.identity.id.value * ".value_label"
@@ -279,16 +279,20 @@ function _check_bay_space(session, line, tap, outgoing, working, drawing)
         rows = split(item["text"], '\n')
         size = get(item,"font_point_size",10)
         width = maximum(rows) do row
-            factor = occursin(r"^(OPEN|Q[0-9]+)$",row) ? 1.1 : 1.5
+            if isnothing(line) && occursin(r"^[0-9]+(\.[0-9]+)? (m|A)$",row)
+                # Proportional equipment digits and one unit glyph.
+                return ceil(Int,size*(0.8*(length(row)-2)+1.55))
+            end
+            factor = occursin(r"^(OPEN|[QW][0-9]+)$",row) ? 1.1 : 1.5
             ceil(Int,length(row)*size*factor)
         end
         return max(width,get(item,"paragraph_width",0)), ceil(Int,size*(1.6*(length(rows)-1)+0.4))
     end
     width, height = envelope(caption)
     left, right = x - 9, x + 14 + width + 2
-    bottom = max(last(p._section_point(outgoing)) + 5, y + 47 + height)
+    bottom = max(last(p._section_point(outgoing)) + 5, last(p._section_point(drawing.position)) + 4 + height)
     conflict() = throw(ServiceError("SEMANTIC_EDIT_REJECTED",
-        "The breaker, lead or label would overlap this drawing. Choose a clear tap or place and wire manually."))
+        "The device, lead or label would overlap this drawing. Choose a clear tap or place and wire manually."))
     overlaps(l, t, r, b) = l <= right && left <= r && t <= bottom && y <= b
     corners = [p.DrawingCoordinate(u,v) for (u,v) in
         ((left,y),(right,y),(right,bottom),(left,bottom),(left,y))]
@@ -305,7 +309,7 @@ function _check_bay_space(session, line, tap, outgoing, working, drawing)
         route.view == session.view && check(route.points)
     end
     for entity in project.drawings.entities
-        entity.container == session.view && entity.identity.id != line.identity.id || continue
+        entity.container == session.view && (isnothing(line) || entity.identity.id != line.identity.id) || continue
         if entity.kind.value == "entity.circle"
             center, edge = p._section_point.(entity.points)
             u,v = center
@@ -338,6 +342,11 @@ function _check_bay_space(session, line, tap, outgoing, working, drawing)
         item === caption && continue
         u,v = first(item["points"])
         w,h = envelope(item)
+        # Only the narrow lead leaves the breaker. Its OPEN label may extend
+        # alongside this lead, but must be clear of the new cable caption.
+        if isnothing(line) && u-2 > x+9 && v+h < last(p._section_point(drawing.position))-10
+            continue
+        end
         overlaps(u-2,v-1.5*get(item,"font_point_size",10),u+w+2,v+h) && conflict()
     end
 end
@@ -380,5 +389,109 @@ function _open_bay_plan(session, action, board_id, tap_id)
     node = only(v.semantic_owner for v in current.graphs.view_projections if v.identity.id == tap.semantic_projection)
     lead = _drafting_direct_conductor_plan(session,action,[node,incoming],[tap.position,pin]; project=working)
     return p._semantic_sld_plan(current,vcat(collect(placement.commands),collect(lead.commands));
+        physical_topology_changed=true)
+end
+
+function _bay_cable_source(project,view,id)
+    p = AIMORAProject
+    devices = [d for d in project.drawings.projections if d.view == view && d.identity.id == id]
+    length(devices) == 1 || return nothing
+    breaker = only(devices)
+    locks = Set(lock.owner for lock in project.drawings.locks)
+    views = [v for v in project.graphs.view_projections if v.identity.id == breaker.semantic_projection]
+    length(views) == 1 || return nothing
+    owner = only(views).semantic_owner
+    assets = [a for a in project.asset_library.assets if a.identity.id == owner]
+    length(assets) == 1 || return nothing
+    asset = only(assets)
+    options = _fixed_port_models(asset)
+    isempty(options) && return nothing
+    model,bound = _fixed_port_model(project,asset,options)
+    bound && model["id"] == "breaker.open" && isempty(asset.realizations) || return nothing
+    incoming,outgoing = _bus_contacts(asset,model)
+    links = [c for c in project.graphs.physical_connections if c.port in (incoming,outgoing)]
+    length(links) == 1 && only(links).port == incoming || return nothing
+    link = only(links)
+    routes = [r for r in project.drawings.routes if r.view == view && r.semantic_connection == link.identity.id]
+    length(routes) == 1 || return nothing
+    route = only(routes)
+    positions = _drafting_projection_terminal_offsets(project,breaker)
+    top = _drafting_terminal_anchor(breaker,positions[incoming])
+    pin = _drafting_terminal_anchor(breaker,positions[outgoing])
+    x,y = p._section_point(pin)
+    px,py = p._section_point(top)
+    px == x && py < y && p._section_point(first(route.points)) == (px,py) || return nothing
+    contacts = [t for t in project.drawings.projections if t.view == view &&
+        !isnothing(t.bus_section) && p._section_point(t.position) == p._section_point(last(route.points))]
+    length(contacts) == 1 || return nothing
+    tap = only(contacts)
+    any(v -> v.identity.id == tap.semantic_projection && v.semantic_owner == link.node,
+        project.graphs.view_projections) || return nothing
+    tap.bus_section in locks && return nothing
+    _,board = p._editable_section(project,view,tap.bus_section)
+    all(layer -> p.drawing_record(project.drawings,layer).visible,
+        (tap.layer,route.layer,breaker.layer)) || return nothing
+    count(d -> d.view == view && any(b -> b.terminal == outgoing,d.terminal_bindings),
+        project.drawings.projections) == 1 || return nothing
+    any(in(locks),(id,breaker.layer,owner,tap.identity.id,tap.layer,tap.bus_section,board.layer,
+        route.identity.id,route.layer,view)) && return nothing
+    return (;breaker,outgoing,pin)
+end
+
+function _bay_cable_plan(session,action,id,metres)
+    p = AIMORAProject
+    project = session.revision.project
+    reject() = throw(ServiceError("SEMANTIC_EDIT_REJECTED",
+        "Choose one unlocked, open board breaker with an unused outgoing terminal and a clear way below."))
+    _supports_open_bay(project,session.view) && !isempty(strip(metres)) || reject()
+    any(lock -> lock.owner == session.layer,project.drawings.locks) && reject()
+    source = _bay_cable_source(project,session.view,id)
+    isnothing(source) && reject()
+    (;breaker,outgoing,pin) = source
+    x,y = p._section_point(pin)
+    cable = _EQUIPMENT_MODELS["cable.length"]
+    entry = cable["catalog"]
+    attrs = Dict{String,Any}("catalog_id"=>entry,"model_id"=>cable["id"],"model_version"=>cable["version"],
+        "rotation"=>90,"model_inputs"=>Dict("nameplate.length"=>metres))
+    placement = _drafting_equipment_placement(session,action,Dict("semantic_ids"=>[entry],"attributes"=>attrs),
+        [p.DrawingCoordinate(x,y+43)])
+    working = project
+    for cmd in placement.commands
+        working,_ = p._apply_command(working,cmd)
+    end
+    drawing = only(c.patch.record for c in placement.commands if c.patch isa p.AddDrawingRecordPatch &&
+        c.patch.record isa p.DrawingProjection)
+    offsets = _drafting_projection_terminal_offsets(working,drawing)
+    terminal(role) = only(b.terminal for b in drawing.terminal_bindings if b.visual_port == role)
+    near = terminal("from")
+    start = _drafting_terminal_anchor(drawing,offsets[near])
+    finish = _drafting_terminal_anchor(drawing,offsets[terminal("to")])
+    sx,sy = p._section_point(start)
+    fx,fy = p._section_point(finish)
+    sx == fx == x && y < sy < fy || reject()
+    _check_bay_space(session,nothing,breaker,finish,working,drawing;start=pin)
+    lead = _drafting_direct_conductor_plan(session,action,[outgoing,near],[pin,start];project=working)
+    return p._semantic_sld_plan(project,vcat(collect(placement.commands),collect(lead.commands));
+        physical_topology_changed=true)
+end
+
+# The new junction starts the lead commands and is removed last on undo.
+# Validate each retained part against its own input, then commit both together.
+function _bay_cable_replay(project,action,commands,undo)
+    p = AIMORAProject
+    replay = collect(commands)
+    boundary = only(i for (i,c) in enumerate(replay) if undo ?
+        c.patch isa p.RemoveGraphElementPatch && c.patch.kind == p.GraphNodeElement :
+        c.patch isa p.AddGraphElementPatch && c.patch.element isa p.GraphNode)
+    split_at = undo ? boundary : boundary-1
+    first_plan,second_plan = undo ? (p._plan_direct_conductor_replay,p._plan_equipment_placement_replay) :
+        (p._plan_equipment_placement_replay,p._plan_direct_conductor_replay)
+    first_part = first_plan(project,action,replay[1:split_at])
+    working = project
+    for cmd in first_part.commands
+        working,_ = p._apply_command(working,cmd)
+    end
+    second_part = second_plan(working,action,replay[split_at+1:end])
+    return p._semantic_sld_plan(project,vcat(collect(first_part.commands),collect(second_part.commands));
         physical_topology_changed=true)
 end
