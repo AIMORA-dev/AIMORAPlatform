@@ -32,7 +32,7 @@ function _drafting_rating_history_available(entries, asset_id)
     entry.kind == :calculation && return all(c -> c.patch.owner.value == asset_id,entry.forward)
     if entry.kind == :equipment_model
         return any(c -> c.patch isa Union{AIMORAProject.SetAssetCommonPropertyPatch,
-            AIMORAProject.UnsetAssetCommonPropertyPatch} && c.patch.owner.value == asset_id, entry.forward)
+            AIMORAProject.UnsetAssetCommonPropertyPatch,AIMORAProject.ReplaceStudyRealizationPatch} && c.patch.owner.value == asset_id, entry.forward)
     end
     return entry.kind == :rating && only(entry.forward).patch.owner.value == asset_id
 end
@@ -167,6 +167,9 @@ function _drafting_inspection_document(session::DraftingSession, identity)
     if !isnothing(model) && model["id"] == "transformer.two_winding_tests" && _is_balanced_feeder(project)
         push!(fields["general"],("calculator.branch","Calculate","Transformer series parameters"))
     end
+    kind = AIMORAProject.terminal_kind(asset)
+    isnothing(kind) || _terminal_inspector!(fields,choices,editable_ratings,asset,kind,
+        session.inline_updates && !AIMORAProject.terminal_content_locked(project,asset.identity.id))
     conventions = _drawing_convention_choices(asset)
     if session.inline_updates && length(conventions) > 1
         key = "drawing.convention"
@@ -286,7 +289,10 @@ function _drafting_inspection_edit(session::DraftingSession, request, operation)
         edits = request["edits"]
         asset = AIMORAProject.canonical_asset(session.revision.project,AIMORAProject.ProjectId(asset_id))
         fixed = !isempty(_fixed_port_models(asset))
-        if !isempty(edits) && all(e -> e["path"] in ("model.id", "model.version") || startswith(e["path"], "nameplate.") ||
+        if !isnothing(AIMORAProject.terminal_kind(asset)) && !isempty(edits) &&
+                all(e -> startswith(e["path"],"terminal."),edits)
+            attributes["terminal_inputs"] = edits
+        elseif !isempty(edits) && all(e -> e["path"] in ("model.id", "model.version") || startswith(e["path"], "nameplate.") ||
                 (fixed && startswith(e["path"],"rating.")), edits)
             attributes["model_inputs"] = edits
         else

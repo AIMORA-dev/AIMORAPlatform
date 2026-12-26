@@ -13,7 +13,7 @@ function conductor_feeder_units()
 end
 
 function conductor_asset_type(kind::Symbol)
-    kind in (:grid,:overhead,:leg) || _semantic_fail(:unsupported_conductor_asset,
+    kind in (:grid,:overhead,:leg) || haskey(_TERMINAL_ROLES,kind) || _semantic_fail(:unsupported_conductor_asset,
         "Expected an AC source, an overhead span or a constant-PQ leg.")
     return SemanticTypeId(NamespaceId("aimora"),ProjectId("asset.conductor.$kind"),v"1.0.0")
 end
@@ -33,12 +33,13 @@ end
 
 function conductor_demand(project::CanonicalProject,owner::ProjectId,scenario::AbstractString)
     asset = canonical_asset(project,owner)
-    asset.asset_type == conductor_asset_type(:leg) && length(asset.realizations) == 1 &&
+    zip = terminal_kind(asset) === :zip
+    (asset.asset_type == conductor_asset_type(:leg) || zip) && length(asset.realizations) == 1 &&
         isempty(asset.overrides) || _semantic_fail(:unsupported_demand_owner,"Select a constant-PQ leg.")
     model = only(asset.realizations)
-    model.model == conductor_model(:leg) && model.representation == StaticPhasor &&
+    model.model == conductor_model(zip ? :zip : :leg) && model.representation == StaticPhasor &&
         model.fidelity == AverageValue && model.availability == ModelExecutable &&
-        isempty(model.derived_parameters) && isempty(model.validity) && length(model.parameters) == 6 ||
+        isempty(model.derived_parameters) && isempty(model.validity) && length(model.parameters) == (zip ? 10 : 6) ||
         _semantic_fail(:unsupported_load_model,"Check the conductor demand model.")
     scenario in ("Base","Peak") || _semantic_fail(:unsupported_operating_point,"Select Base or Peak.")
     reference = conductor_feeder_units()
@@ -62,6 +63,7 @@ function _leg_labels(project,owner)
 end
 
 function conductor_pairs(project,owner)
+    terminal_kind(canonical_asset(project,owner)) === :zip && return Tuple{String,String}[]
     labels = _leg_labels(project,owner)
     blocked = any(lock -> DrawingContentLock in lock.aspects &&
         any(label -> label.identity.id == lock.owner,labels),project.drawings.locks)
@@ -126,6 +128,8 @@ function plan_conductor_demand(project::CanonicalProject,action::ProjectId,owner
         scenario::AbstractString,p_w::ExactDecimal,q_var::ExactDecimal,source::ProvenanceSource;
         connection::Union{Nothing,Tuple{String,String}}=nothing)
     p_w.coefficient >= 0 || _semantic_fail(:invalid_load_demand,"Enter nonnegative absorbed W.")
+    terminal_kind(canonical_asset(project,owner)) === :zip && terminal_content_locked(project,owner) &&
+        _semantic_fail(:locked_terminal,"Unlock the equipment before editing.")
     current = conductor_demand(project,owner,scenario)
     conductor_demand(project,owner,scenario == "Base" ? "Peak" : "Base")
     model = only(canonical_asset(project,owner).realizations)

@@ -2,7 +2,7 @@
 
 const _WIRE_NAMES = (:A,:B,:C,:N)
 const _WIRE_ASSETS = (:grid,:overhead,:leg)
-_is_conductor_feeder(project) = any(a -> any(k -> a.asset_type ==
+_is_conductor_feeder(project) = any(a -> !isnothing(AIMORAProject.terminal_kind(a)) || any(k -> a.asset_type ==
     AIMORAProject.conductor_asset_type(k),_WIRE_ASSETS),project.asset_library.assets)
 
 function _conductor_inputs(asset,kind)
@@ -55,6 +55,8 @@ function _conductor_case(project,scenario,revision)
     _require_conductor_api()
     scenario in ("Base","Peak") || _feeder_error("Choose Base or Peak.")
     p = AIMORAProject
+    any(a -> !isnothing(p.terminal_kind(a)),project.asset_library.assets) &&
+        return _terminal_case(project,scenario,revision)
     reference = p.conductor_feeder_units()
     connected = _conductor_connections(project.graphs)
     assets = project.asset_library.assets
@@ -145,10 +147,12 @@ function _conductor_description(project)
     for scenario in ("Base","Peak")
         try
             case,_,_ = _validated_conductors(project,scenario,"readiness")
+            owners = case isa _Flow.TerminalNetwork ? _terminal_owners(project) : Dict{String,String}()
             demands = map(case.loads) do leg
-                p,q = AIMORAProject.conductor_demand(project,AIMORAProject.ProjectId(leg.id),scenario)
-                pairs = AIMORAProject.conductor_pairs(project,AIMORAProject.ProjectId(leg.id))
-                Dict("id"=>leg.id,"bus"=>leg.bus,"phase"=>string(leg.phase),
+                id = get(owners,leg.id,leg.id)
+                p,q = AIMORAProject.conductor_demand(project,AIMORAProject.ProjectId(id),scenario)
+                pairs = AIMORAProject.conductor_pairs(project,AIMORAProject.ProjectId(id))
+                Dict("id"=>id,"bus"=>leg.bus,"phase"=>string(leg.phase),
                     "connections"=>[Dict("phase"=>a,"return_conductor"=>b) for (a,b) in pairs],
                     "return_conductor"=>string(leg.return_conductor),"p_w"=>leg.p_w,"q_var"=>leg.q_var,
                     "p_text"=>_engineering_decimal_text(p),"q_text"=>_engineering_decimal_text(q))
@@ -184,7 +188,10 @@ function _run_conductor_feeder(session,parameters,revision)
         captions[row.bus] = isnothing(row.vuf_percent) ? "VUF unavailable" :
             "VUF   $(round(row.vuf_percent;digits=4)) %"
     end
-    for span in case.spans
+    if case isa _Flow.TerminalNetwork
+        _terminal_presentation!(response,captions,session.revision.project,case,point)
+    end
+    for span in (case isa _Flow.TerminalNetwork ? () : case.spans)
         id = string(span.line.id)
         ends = (id * ".from",id * ".to")
         rated = [t for t in response["terminals"] if t["id"] in ends && !isnothing(t["loading_percent"])]

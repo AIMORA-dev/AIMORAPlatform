@@ -112,6 +112,14 @@ const _DRAFTING_EQUIPMENT_SYMBOLS = Dict(
 )
 
 const _DRAFTING_MODEL_SYMBOLS = Dict(
+    AIMORAProject.conductor_asset_type(:boundary) => "power.grid_supply",
+    AIMORAProject.conductor_asset_type(:impedance) => "network.overhead_line",
+    AIMORAProject.conductor_asset_type(:line) => "network.overhead_line",
+    AIMORAProject.conductor_asset_type(:link) => "switching.circuit_breaker",
+    AIMORAProject.conductor_asset_type(:regulator) => "transformer.two_winding",
+    AIMORAProject.conductor_asset_type(:transformer) => "transformer.two_winding",
+    AIMORAProject.conductor_asset_type(:capacitor) => "passive.shunt_capacitor",
+    AIMORAProject.conductor_asset_type(:zip) => "load.static",
     AIMORAProject.conductor_asset_type(:grid) => "power.grid_supply",
     AIMORAProject.conductor_asset_type(:overhead) => "network.overhead_line",
     AIMORAProject.conductor_asset_type(:leg) => "load.static",
@@ -886,7 +894,11 @@ function _drafting_scene(project, view_id, limits; layer_filter = nothing, plott
             continue
         end
         state = symbol.default_state
-        if symbol.id == "switching.circuit_breaker" && balanced
+        if symbol.id == "switching.circuit_breaker" && AIMORAProject.terminal_kind(semantic_assets[owner_id]) === :link
+            setting = _conductor_inputs(semantic_assets[owner_id],:link)
+            state = get(setting,"state",nothing)
+            state in ("closed","open") || _feeder_error("Check the fixed switch state.")
+        elseif symbol.id == "switching.circuit_breaker" && balanced
             device_asset = semantic_assets[owner_id]
             options = _fixed_port_models(device_asset)
             if !isempty(options)
@@ -1739,6 +1751,10 @@ function _drafting_plan(session::DraftingSession, request)
     if operation == "inspector.change_rating"
         session.inline_updates && length(selection) == 1 && isempty(points) ||
             throw(ServiceError("INSPECTOR_EDIT_UNAVAILABLE", "Rating edits require one asset in an inline project."))
+        if haskey(request["attributes"], "terminal_inputs")
+            length(request["attributes"]) == 1 || _feeder_error("Submit terminal settings separately.")
+            return _terminal_inspector_plan(session,action,only(selection),request["attributes"]["terminal_inputs"])
+        end
         if haskey(request["attributes"], "model_inputs")
             return _equipment_model_edit(project, action, only(selection), request["attributes"]["model_inputs"])
         end
@@ -2048,7 +2064,9 @@ function _drafting_plan(session::DraftingSession, request)
             replay = [AIMORAProject._semantic_sld_command(action, i, "model_history", c.patch)
                 for (i,c) in enumerate(commands)]
             return AIMORAProject._semantic_sld_plan(project, replay; physical_topology_changed =
-                any(c -> c.patch isa Union{AIMORAProject.AddGraphElementPatch,AIMORAProject.RemoveGraphElementPatch}, replay))
+                any(c -> c.patch isa Union{AIMORAProject.AddGraphElementPatch,AIMORAProject.RemoveGraphElementPatch} ||
+                    (c.patch isa AIMORAProject.ReplaceStudyRealizationPatch &&
+                     AIMORAProject.terminal_kind(AIMORAProject.canonical_asset(project,c.patch.owner)) === :link), replay))
         end
         entry.kind == :calculation && return AIMORAProject._series_replay(project,action,commands)
         entry.kind == :rating && return AIMORAProject._plan_engineering_field_replay(project, action, commands)
@@ -2609,7 +2627,7 @@ function _commit_drafting!(session::DraftingSession, request)
         elseif operation in ("study.edit_demand","study.switch_link")
             :equipment_model
         elseif operation == "inspector.change_rating"
-            haskey(request["attributes"], "model_inputs") ? :equipment_model : :rating
+            any(k -> haskey(request["attributes"],k),("terminal_inputs","model_inputs")) ? :equipment_model : :rating
         else
             :drawing
         end

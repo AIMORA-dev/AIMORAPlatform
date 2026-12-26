@@ -227,11 +227,29 @@ Base.:(==)(left::FormatResult, right::FormatResult) =
 format_succeeded(result::FormatResult) =
     !isnothing(result.value) && !any(diagnostic -> diagnostic.severity == DiagnosticError, result.diagnostics)
 
-"""A UTF-8 source document with precomputed physical line starts."""
+# A compact document can put every token on one physical line. Count UTF-8
+# continuation bytes per complete block to bound the work of locating a token,
+# including when a block boundary falls inside a multibyte character.
+const _COLUMN_BLOCK_BYTES = 128
+_is_continuation(byte::UInt8) = byte & 0xc0 == 0x80
+
+function _continuation_index(text::String)
+    isascii(text) && return FormatItemList{Int}()
+    counts = Int[0]
+    count = 0
+    for (i, byte) in enumerate(codeunits(text))
+        count += _is_continuation(byte)
+        i % _COLUMN_BLOCK_BYTES == 0 && push!(counts, count)
+    end
+    return FormatItemList(counts)
+end
+
+"""A UTF-8 source document with precomputed line starts and scalar position index."""
 struct SourceDocument
     provenance::DocumentProvenance
     text::String
     line_starts::Tuple{Vararg{Int}}
+    continuations::FormatItemList{Int}
 
     function SourceDocument(
         provenance::DocumentProvenance,
@@ -239,12 +257,15 @@ struct SourceDocument
         line_starts::Tuple{Vararg{Int}},
         ::Val{:validated_source_document},
     )
-        return new(provenance, text, line_starts)
+        return new(provenance, text, line_starts, _continuation_index(text))
     end
 end
 
 Base.:(==)(left::SourceDocument, right::SourceDocument) =
     left.provenance == right.provenance && left.text == right.text
+
+Base.hash(document::SourceDocument, seed::UInt) =
+    hash(document.text, hash(document.provenance, seed))
 
 function _utf8_sequence_status(bytes::AbstractVector{UInt8}, index::Int)
     byte = bytes[index]
@@ -400,16 +421,27 @@ function _source_line(line_starts::Tuple{Vararg{Int}}, target::Int)
     return upper
 end
 
+function _continuations_before(document::SourceDocument, target::Int)
+    block = (target - 1) ÷ _COLUMN_BLOCK_BYTES
+    count = document.continuations[block + 1]
+    for i in (block * _COLUMN_BLOCK_BYTES + 1):(target - 1)
+        count += _is_continuation(codeunit(document.text, i))
+    end
+    return count
+end
+
 """Resolve a one-based UTF-8 byte boundary to a physical source position."""
 function source_position(document::SourceDocument, byte::Integer)
     target = _validate_source_byte(document, byte)
     line = _source_line(document.line_starts, target)
     line_start = document.line_starts[line]
-    column = 1
-    index = line_start
-    while index < target
-        index = nextind(document.text, index)
-        column += 1
+    distance = target - line_start
+    column = if isempty(document.continuations)
+        distance + 1
+    elseif distance <= _COLUMN_BLOCK_BYTES
+        1 + length(document.text, line_start, target - 1)
+    else
+        1 + distance - (_continuations_before(document, target) - _continuations_before(document, line_start))
     end
     return SourcePosition(target, line, column)
 end

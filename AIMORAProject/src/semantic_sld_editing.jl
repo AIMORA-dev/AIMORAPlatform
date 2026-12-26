@@ -645,8 +645,11 @@ function _attached_captions(project, projection, replacement)
         if item.identity.id == projection.semantic_projection]
     length(owners) == 1 || return DrawingLabel[]
     owner = only(owners)
+    terminal = any(asset -> asset.identity.id == owner && !isnothing(terminal_kind(asset)),
+        project.asset_library.assets)
     labels = [label for label in project.drawings.labels if label.view == projection.view &&
-        label.bound_owner == owner && label.bound_field in ("designator", "nameplate", "electrical_values")]
+        label.bound_owner == owner && (label.bound_field in ("designator", "nameplate", "electrical_values") ||
+            (terminal && label.bound_field in ("terminal_caption", "conductor_result")))]
     isempty(labels) && return DrawingLabel[]
     representations = Set(item.identity.id for item in project.graphs.view_projections
         if item.semantic_owner == owner)

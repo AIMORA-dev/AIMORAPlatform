@@ -38,6 +38,21 @@ end
     @test source_bytes(document) != copy
 end
 
+@testset "Document identity is independent of its position index" begin
+    for text in ("source", repeat("Ω⚡", 4096))
+        first_doc = source_document(text).value
+        lookup = Dict(first_doc => :original)
+        for document in (source_document(text).value, deepcopy(first_doc))
+            @test first_doc == document
+            @test isequal(first_doc, document)
+            @test hash(first_doc) == hash(document)
+            @test lookup[document] === :original
+            @test length(Set([document, first_doc])) == 1
+        end
+        @test !haskey(lookup, source_document(text; source_name = "other").value)
+    end
+end
+
 @testset "untrusted source admission" begin
     invalid_cases = [
         (UInt8[0xc0], 1),
@@ -210,9 +225,61 @@ function semantic_format_value(node::FormatNode)
     error("unknown test format value")
 end
 
+@testset "Compact YAML keeps scalar positions across UTF-8 block boundaries" begin
+    for pad in 124:128
+        prefix = repeat("x", pad)
+        text = prefix * repeat("⚡β𐍈z", 97) * "\r\n" * repeat("AΩλ", 100) * "\n"
+        document = source_document(text).value
+        @test document.provenance.content_sha256 == bytes2hex(sha256(text))
+        line, column = 1, 1
+        for i in eachindex(text)
+            @test source_position(document, i) == SourcePosition(i, line, column)
+            if text[i] == '\n'
+                line += 1
+                column = 1
+            else
+                column += 1
+            end
+        end
+        @test source_position(document, sizeof(text) + 1) == SourcePosition(sizeof(text) + 1, 3, 1)
+        @test_throws ArgumentError source_position(document, pad + 2)
+    end
+    for token in ("\"line\"", "\"phase-Ω\"")
+        start = "[" * repeat(token * ", ", 4096)
+        bad = parse_restricted_yaml(start * "yes]")
+        diagnostic = only(bad.diagnostics)
+        @test diagnostic.code == :implicit_scalar_prohibited
+        @test diagnostic.span.start == SourcePosition(sizeof(start) + 1, 1, length(start) + 1)
+        text = start * token * "]"
+        doc = parse_restricted_yaml(text).value
+        @test source_slice(doc.source, doc.root.span) == text
+        emitted = serialize_restricted_yaml(doc).value
+        reopened = parse_restricted_yaml(collect(emitted.bytes)).value
+        @test semantic_format_value(doc.root) == semantic_format_value(reopened.root)
+    end
+end
+
 function mapping_entry(node::FormatNode, key::String)
     node.value isa FormatMapping || error("test node is not a mapping")
     return only(entry for entry in node.value.entries if entry.key.value.value == key)
+end
+
+@testset "Locations at escaped scalar and newline boundaries" begin
+    escaped = "\"\\u03a9\""
+    prefix = "key: [" * repeat("\"Ω\",", 100)
+    text = prefix * escaped * "]\r\nnext: β\rlast: λ\n"
+    doc = parse_restricted_yaml(text).value
+    final = last(mapping_entry(doc.root, "key").value.value.elements)
+    @test final.value == FormatString("Ω")
+    @test source_slice(doc.source, final.span) == escaped
+    @test final.span.start == SourcePosition(sizeof(prefix) + 1, 1, length(prefix) + 1)
+    @test source_slice(doc.source, mapping_entry(doc.root, "last").value.span) == "λ"
+    lf = findfirst('\n', text)
+    @test source_position(doc.source, lf) == SourcePosition(lf, 1, length(prefix * escaped * "]\r") + 1)
+    @test source_position(doc.source, lf + 1) == SourcePosition(lf + 1, 2, 1)
+    @test source_slice(doc.source, source_span(doc.source, lf, lf)) == ""
+    @test_throws ArgumentError source_span(doc.source, lf, 1)
+    @test source_slice(doc.source, source_span(doc.source, 1, sizeof(text) + 1)) == text
 end
 
 @testset "restricted YAML compact authoring grammar" begin
