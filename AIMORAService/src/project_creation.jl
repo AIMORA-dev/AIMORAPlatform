@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 _new_drawing_project_id(identity::UUID) = AIMORAProject.ProjectId("project.p" * replace(string(identity), "-" => ""))
 
+# Git can check out the single-line example with either LF or CRLF at EOF.
+# Authenticate the entire file before writing and preserve the installed bytes.
+function _stage_industrial_feeder(staged::String, bytes::Vector{UInt8})
+    bytes2hex(sha256(bytes)) in (
+        "f7fd202666cb67782057fe0103cff86d64ed9057b029dad2023f8080c2c6447d",
+        "6c75c15bcf62a8bf777d747425e10042586eb925de90afaa10bfa0b2ad9d28a5",
+    ) || throw(ServiceError("INVALID_PROJECT", "Check the installed industrial feeder version."))
+    write(staged, bytes)
+end
+
 function _create_drawing_project!(state::ServiceState, parameters::AbstractDict)
     all(key -> key in ("path", "name", "mode"), keys(parameters)) || throw(ServiceError(
         "INVALID_REQUEST", "New Drawing accepts a destination path, project name, and drawing mode."))
@@ -35,10 +45,7 @@ function _create_drawing_project!(state::ServiceState, parameters::AbstractDict)
             isfile(template) || throw(ServiceError("RESOURCE_NOT_FOUND",
                 "Install AIMORAResources with the balanced industrial feeder example."))
             bounded_file_size(template,state.configuration.limits.max_project_bytes)
-            bytes = read(template)
-            bytes2hex(sha256(bytes)) == "f7fd202666cb67782057fe0103cff86d64ed9057b029dad2023f8080c2c6447d" ||
-                throw(ServiceError("INVALID_PROJECT","Check the installed industrial feeder version."))
-            write(staged,bytes)
+            _stage_industrial_feeder(staged, read(template))
         else
             AIMORAProject.save_project(staged, project)
         end

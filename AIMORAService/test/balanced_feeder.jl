@@ -145,6 +145,32 @@ end
     end
 end
 
+@testset "Industrial feeder checkout line endings preserve exact template bytes" begin
+    installed = read(joinpath(@__DIR__, "..", "..", "..", "AIMORAResources",
+        "AIMORACases", "examples", "core", "balanced_feeder", "feeder.aimora.yaml"), String)
+    body = chomp(installed)
+    @test !occursin(r"[\r\n]", body)
+    lf = Vector{UInt8}(codeunits(body * "\n"))
+    crlf = Vector{UInt8}(codeunits(body * "\r\n"))
+    mktempdir() do root
+        path = joinpath(root, "study.aimora.yaml")
+        for bytes in (lf, crlf)
+            AIMORAService._stage_industrial_feeder(path, bytes)
+            @test read(path) == bytes
+        end
+        absent = joinpath(root, "absent.aimora.yaml")
+        for invalid in (body, body * "\n\n", body * "\r\n\r\n", body * " \n",
+                body * "\r", "{\n" * chop(body; head=1, tail=0) * "\n",
+                replace(body, "Q35" => "Q36"; count=1) * "\n")
+            bytes = Vector{UInt8}(codeunits(invalid))
+            @test_throws ServiceError AIMORAService._stage_industrial_feeder(path, bytes)
+            @test read(path) == crlf
+            @test_throws ServiceError AIMORAService._stage_industrial_feeder(absent, bytes)
+            @test !ispath(absent)
+        end
+    end
+end
+
 @testset "Training and study copies have distinct contact ownership" begin
     mktempdir() do root
         state = AIMORAService.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"contact.sock"),
