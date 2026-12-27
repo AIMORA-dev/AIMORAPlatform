@@ -144,4 +144,49 @@ end
         @test demand("Peak") == (p_kw=parse_exact_decimal("60"),q_kvar=parse_exact_decimal("25"))
     end
 end
+
+@testset "Training and study copies have distinct contact ownership" begin
+    mktempdir() do root
+        state = AIMORAService.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"contact.sock"),
+            session_token=repeat("s",64),allowed_roots=[root]))
+        send(method,args) = AIMORAService.dispatch_request!(state,string(gensym(:request)),method,args).result
+        pump = joinpath(root,"pump.aimora.yaml")
+        examples = joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","examples","core")
+        cp(joinpath(examples,"industrial_feeder","pump_station.aimora.yaml"),pump)
+        original = read(pump)
+        source = send("project.open",Dict("path"=>pump,"mode"=>"drafting"))
+        @test source["training_drawing"] == "pump_station"
+        @test !haskey(source,"balanced_feeder")
+        create(path) = send("project.create",Dict("path"=>path,"name"=>"Feeder","mode"=>"industrial_feeder"))
+        @test_throws ServiceError create(pump)
+        path = joinpath(root,"balanced.aimora.yaml")
+        stage = create(path)
+        @test read(path) == read(joinpath(examples,"balanced_feeder","feeder.aimora.yaml"))
+        @test read(pump) == original
+        @test !haskey(stage,"training_drawing")
+        @test stage["project_id"] != source["project_id"]
+        @test all(s["valid"] for s in values(stage["balanced_feeder"]))
+        @test_throws ServiceError create(path)
+        pid = stage["project_id"]
+        id = Dict("project_id"=>pid,"asset_id"=>"Q21")
+        device = only(i for i in stage["drawing_scene"]["symbol_instances"] if i["owner_id"]=="Q21")
+        inspect() = send("inspector.describe",merge(id,Dict("view_id"=>stage["drawing_view_id"],
+            "projection_id"=>device["projection_id"])))
+        before = inspect()
+        @test before["values"]["contact.position"]["value"]=="CLOSED"
+        change(model,revision) = send("inspector.commit",merge(id,Dict("base_revision"=>revision,
+            "edits"=>[Dict("path"=>"model.id","value"=>model)])))
+        opened = change("breaker.rated_open",before["revision"])
+        @test opened["status"]=="accepted"
+        for scenario in ("Base","Peak")
+            point = opened["balanced_feeder"][scenario]
+            @test !point["valid"]
+            @test occursin("Unsupplied loads: L21, L35",point["reason"])
+        end
+        @test_throws ServiceError change("breaker.rated_closed",before["revision"])
+        @test inspect()["values"]["contact.position"]["value"]=="OPEN"
+        restored = change("breaker.rated_closed",inspect()["revision"])
+        @test restored["balanced_feeder"]==stage["balanced_feeder"]
+    end
+end
 end

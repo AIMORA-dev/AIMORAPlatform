@@ -70,6 +70,10 @@ function _drafting_study_description(project; writable = false)
         "can_run_transient" => !isnothing(readiness.input),
         "transient_readiness" => readiness.reason,
     )
+    if project.metadata.identity.id.value == "project.pump_station" &&
+            !_is_balanced_feeder(project) && !_is_conductor_feeder(project)
+        result["training_drawing"] = "pump_station"
+    end
     if _is_conductor_feeder(project)
         result["conductor_feeder"] = _conductor_description(project)
         result["can_edit_demand"] = writable

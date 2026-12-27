@@ -194,6 +194,14 @@ end
 
 _feeder_reasons(issues) = join((d.id * " · " * string(d.code) * " · " * d.message for d in issues),"\n")
 
+function _feeder_reasons(issues,case)
+    missing = Set(d.id for d in issues if d.code === :unsupplied_bus)
+    loads = sort!([l.id for l in case.loads if l.bus in missing])
+    reasons = _feeder_reasons(issues)
+    isempty(loads) && return reasons
+    return "Unsupplied loads: $(join(loads, ", ")). Restore the supply path before running.\n" * reasons
+end
+
 function _feeder_description(project)
     result = Dict{String,Any}()
     for scenario in AIMORAProject._BALANCED_CASES
@@ -207,7 +215,7 @@ function _feeder_description(project)
                     "q_text"=>_engineering_decimal_text(demand.q_kvar))
             end
             result[scenario] = Dict("valid"=>isempty(issues),"loads"=>loads,"nominal_load_preview"=>true,
-                "reason"=>_feeder_reasons(issues))
+                "reason"=>_feeder_reasons(issues,case))
         catch err
             err isa Union{ServiceError,AIMORAProject.SemanticValidationError} || rethrow()
             result[scenario] = Dict("valid"=>false,"reason"=>err.message,"loads"=>Any[])
@@ -343,7 +351,7 @@ function _run_balanced_feeder(session,parameters,revision)
     scenario = _required_string(parameters,"scenario";maximum_bytes=16)
     case = _balanced_case(session.revision.project,scenario,revision)
     issues = AIMORA.PowerFlowStudy.validate_case(case)
-    isempty(issues) || _feeder_error(_feeder_reasons(issues))
+    isempty(issues) || _feeder_error(_feeder_reasons(issues,case))
     _activate_drafting_study_backend!()
     point = Base.invokelatest(AIMORA.PowerFlowStudy.run_power_flow,case)
     revision == drafting_revision(session) ||

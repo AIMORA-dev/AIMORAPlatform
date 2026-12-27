@@ -194,6 +194,7 @@ include(joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","exampl
                 opened || continue
                 for bus in ("bus.w35","bus.load35")
                     @test occursin(bus * " · unsupplied_bus",point["reason"])
+                    @test occursin("Unsupplied loads: L35",point["reason"])
                 end
                 rejection = try
                     solve(stage["revision"],scenario)

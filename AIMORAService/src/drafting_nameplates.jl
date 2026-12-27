@@ -212,6 +212,8 @@ end
 
 function _fixed_port_edit(project, action, asset, options, edits)
     p = AIMORAProject
+    p.terminal_content_locked(project,asset.identity.id) &&
+        _nameplate_error("Unlock the equipment before editing its model.")
     current, bound = _fixed_port_model(project,asset,options)
     isempty(asset.realizations) || _nameplate_error("Resolve dependent study realizations before editing.")
     changes = Dict{String,String}()
@@ -263,7 +265,11 @@ function _fixed_port_fields!(fields,choices,editable,project,asset,options,writa
     for (key,label) in (("study","Study"),("basis","Basis"),("sign","Sign convention"),("unknown","Unknown values"))
         push!(limits,("model." * key,label,model[key]))
     end
-    writable &= isempty(asset.realizations)
+    writable &= isempty(asset.realizations) && !AIMORAProject.terminal_content_locked(project,asset.identity.id)
+    if bound && writable && _is_balanced_feeder(project) && model["id"] in ("breaker.rated_open","breaker.rated_closed") &&
+            all(id -> any(m -> m["id"] == id,options), ("breaker.rated_open","breaker.rated_closed"))
+        pushfirst!(fields["general"],("contact.position","Contact state",uppercase(get(model,"contact_state","open"))))
+    end
     writable && push!(editable,"model.id")
     for pin in model["ports"]
         role = pin["role"]
