@@ -227,6 +227,15 @@ include(joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","exampl
         @test send("project.save",base)["saved"]
         send("project.close",Dict("project_id"=>base["project_id"]))
         after = open_project(path).value.project
+        leg_model(doc) = only(canonical_asset(doc,ProjectId("lights")).realizations)
+        leg_field(doc,key) = only(p for p in leg_model(doc).parameters if string(p.path)==key)
+        @test leg_model(project).provenance == leg_model(after).provenance
+        @test leg_field(project,"return") == leg_field(after,"return")
+        @test leg_field(after,"phase").provenance.licence.id == "LicenseRef-User"
+        watts = leg_field(after,"base.active")
+        @test watts.provenance == watts.value.provenance
+        @test watts.provenance.licence.id == "LicenseRef-User"
+        @test watts.provenance != leg_field(after,"phase").provenance
         @test project.drawings.routes == after.drawings.routes
         @test project.drawings.projections == after.drawings.projections
         link(x) = only(c for c in x.graphs.physical_connections if c.port.value == "lights.supply")

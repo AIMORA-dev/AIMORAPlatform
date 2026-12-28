@@ -184,6 +184,15 @@ include(joinpath(@__DIR__,"..","..","..","AIMORAResources","AIMORACases","exampl
             @test length(r.derived_parameters)==(line ? 3 : 2)
             @test all(x->!isempty(x.upstream_hashes),r.derived_parameters)
             @test AIMORAService._balanced_case(saved,"Peak","revision").frequency_hz==50
+            if line
+                stage = edit("study.switch_link",Dict("closed"=>false))
+                @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+                reopened = canonical_asset(open_project(path).value.project,owner)
+                contact = only(x for x in reopened.common if string(x.path)=="flow.closed")
+                @test contact.value === false
+                @test contact.provenance.licence.id == "LicenseRef-User"
+                @test reopened.provenance == canonical_asset(saved,owner).provenance
+            end
         end
     end
 end

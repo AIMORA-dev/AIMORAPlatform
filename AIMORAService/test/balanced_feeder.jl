@@ -138,10 +138,28 @@ end
         @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
         demand(scenario) = balanced_load_demand(open_project(path).value.project,ProjectId("L35"),scenario)
         @test demand("Base").p_kw == parse_exact_decimal("35")
+        persisted() = AIMORAProject._declared_demand(
+            canonical_asset(open_project(path).value.project,ProjectId("L35")),"Base")
+        prior = persisted()
         stage = edit(Dict();operation="edit.redo")
         @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
         @test demand("Base") == (p_kw=parse_exact_decimal("30"),q_kvar=parse_exact_decimal("40"))
         @test demand("Peak") == (p_kw=parse_exact_decimal("60"),q_kvar=parse_exact_decimal("25"))
+        both = persisted()
+        @test both.provenance == prior.provenance
+        stage = edit(Dict("scenario"=>"Base","p_kw"=>"31","q_kvar"=>"40"))
+        @test send("project.save",Dict("project_id"=>pid,"base_revision"=>stage["revision"]))["saved"]
+        one = persisted()
+        @test one.provenance == prior.provenance
+        for (a,b) in zip(both.parameters,one.parameters)
+            if string(a.path) == "base.demand.active"
+                @test a.provenance != b.provenance
+                @test b.provenance == b.value.provenance
+                @test b.provenance.licence.id == "LicenseRef-User"
+            else
+                @test a == b
+            end
+        end
     end
 end
 

@@ -84,10 +84,14 @@ function plan_balanced_demand(project::CanonicalProject, action::ProjectId, owne
     balanced_load_demand(project,owner,other)
     r = _declared_demand(canonical_asset(project,owner),scenario)
     updates = _demand_properties(scenario,p_kw,q_kvar,source)
-    inputs = [prop for prop in r.parameters if !any(u -> u.path == prop.path,updates)]
-    append!(inputs,updates)
+    inputs = collect(r.parameters)
+    for update in updates
+        i = only(findall(prop -> prop.path == update.path, inputs))
+        inputs[i].value.quantity == update.value.quantity && continue
+        inputs[i] = update
+    end
     replacement = StudyRealization(r.id,r.model,r.representation,r.fidelity,r.availability,
-        r.qualification,inputs,DerivedAssetProperty[],ValidityLimit[],source)
+        r.qualification,inputs,DerivedAssetProperty[],ValidityLimit[],r.provenance)
     command = _semantic_sld_command(action, 1, "demand", ReplaceStudyRealizationPatch(owner, replacement))
     return _semantic_sld_plan(project, [command]; physical_topology_changed = false)
 end

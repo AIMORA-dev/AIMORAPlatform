@@ -137,6 +137,16 @@ function example(;locked=false, order="A,earth", load_id="consumer")
 end
 
 
+function inspector_demand(send,pid,owner,edits)
+    target = Dict("project_id"=>pid,"asset_id"=>owner)
+    doc = send("project.describe",Dict("project_id"=>pid))
+    instance = only(i for i in doc["drawing_scene"]["symbol_instances"] if i["owner_id"]==owner)
+    info = send("inspector.describe",merge(target,Dict("view_id"=>doc["drawing_view_id"],
+        "projection_id"=>instance["projection_id"])))
+    @test haskey(info["values"],"terminal.base.active")
+    return send("inspector.commit",merge(target,Dict("base_revision"=>info["revision"],"edits"=>edits)))
+end
+
 function check(root)
     path=joinpath(root,"feeder.aimora.yaml")
     original=example()
@@ -175,18 +185,38 @@ function check(root)
     @test reasons()["valid"]
     initial=revision()
     setting=Dict("path"=>"terminal.base.active","value"=>"220")
-    function apply_settings(attrs)
-        send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>revision(),
-            "transaction_id"=>string(gensym(:setting)),"operation"=>"inspector.change_rating",
-            "semantic_ids"=>["econsumer"],"points"=>[],"attributes"=>attrs))
-    end
-    @test_throws S.ServiceError apply_settings(Dict("terminal_inputs"=>[setting],"designator"=>"ZZ"))
-    for inputs in ([setting,setting], [merge(setting,Dict("path"=>"terminal.peak.unknown"))],
-            [merge(setting,Dict("display_unit"=>"kW"))],[merge(setting,Dict("unexpected"=>"yes"))],
-            [setting,merge(setting,Dict("path"=>"terminal.peak.reactive"))])
-        @test_throws S.ServiceError apply_settings(Dict("terminal_inputs"=>inputs))
+    function rejection(f,code,message)
+        caught = try
+            f()
+            nothing
+        catch err
+            err isa S.ServiceError || rethrow()
+            (err.code,err.message)
+        end
+        @test caught == (code,message)
         @test revision()==initial
     end
+    unsupported = "Choose a supported setting for this device and scenario."
+    for (inputs,code,message) in (
+            ([setting,setting],"INVALID_REQUEST","Inspector edits contain duplicate paths."),
+            ([setting,Dict("path"=>"asset.display_name","value"=>"ZZ")],
+                "INSPECTOR_EDIT_UNAVAILABLE","Edit one declared engineering value at a time."),
+            ([merge(setting,Dict("path"=>"terminal.peak.unknown"))],"STUDY_REJECTED",unsupported),
+            ([merge(setting,Dict("display_unit"=>"kW"))],"STUDY_REJECTED","Use the displayed units."),
+            ([setting,merge(setting,Dict("path"=>"terminal.peak.reactive"))],"STUDY_REJECTED",unsupported))
+        rejection(() -> inspector_demand(send,pid,"econsumer",inputs),code,message)
+    end
+    # Public inspection normalizes away unrelated keys. Check the raw planner contract directly.
+    loaded = open_project(path).value
+    session = S.DraftingSession(loaded,ProjectId(describe()["drawing_view_id"]),
+        first(loaded.project.drawings.layers).identity.id,state.configuration.limits,initial;inline_updates=true)
+    bad = merge(setting,Dict("unexpected"=>"yes"))
+    rejection(() -> S._terminal_inspector_plan(session,ProjectId("change"),ProjectId("econsumer"),[bad]),
+        "STUDY_REJECTED","Use the displayed units.")
+    mixed = Dict("transaction_id"=>"mixed","operation"=>"inspector.change_rating",
+        "semantic_ids"=>["econsumer"],"points"=>Any[],
+        "attributes"=>Dict("terminal_inputs"=>[setting],"designator"=>"ZZ"))
+    rejection(() -> S._drafting_plan(session,mixed),"STUDY_REJECTED","Submit terminal settings separately.")
     edit("econsumer","terminal.base.active","220")
     @test only(reasons()["loads"])["p_w"]==220
     @test only(describe()["conductor_feeder"]["Peak"]["loads"])["p_w"]==300
@@ -209,9 +239,87 @@ function check(root)
     @test reasons()["valid"]
     saved=open_project(path).value.project
     @test saved.graphs.physical_connections==original.graphs.physical_connections
+    for (id,field) in (("econsumer","base.active"),("etap","secondary.ratio"),("eswitch","state"))
+        model(doc) = only(P.canonical_asset(doc,ProjectId(id)).realizations)
+        before, after = model(original), model(saved)
+        @test after.provenance == before.provenance
+        untouched(r) = [p for p in r.parameters if string(p.path) != field]
+        @test untouched(after) == untouched(before)
+        prop = only(p for p in after.parameters if string(p.path) == field)
+        @test prop.provenance.licence.id == "LicenseRef-User"
+        @test startswith(prop.provenance.citation,"User-entered ")
+        if id != "eswitch"
+            @test prop.value.provenance == prop.provenance
+        end
+    end
     point=first(S._validated_conductors(saved,"Base",revision()))
     @test only(point.loads).p_w==220
     @test only(d for d in point.elements if d.id=="tap").y_s[1,1]==1.21
+end
+
+@testset "Terminal demand edits retain the imported model and identify the user input" begin
+    mktempdir() do root
+        reference = joinpath(@__DIR__, "..", "..", "..", "AIMORAResources",
+            "references", "distribution")
+        path = joinpath(root, "feeder.aimora.yaml")
+        cp(joinpath(reference, "IEEE13_Assets.aimora.yaml"), path)
+        notice = "IEEE13_Assets.NOTICE.txt"
+        cp(joinpath(reference, notice), joinpath(root, notice))
+        state = S.ServiceState(ServiceConfiguration(endpoint=joinpath(root,"test.sock"),
+            session_token=repeat("f",64), allowed_roots=[root]))
+        send(method,args) = S.dispatch_request!(state,string(gensym(:terminal)),method,args).result
+        reopen() = send("project.open",Dict("path"=>path,"mode"=>"drafting"))
+        pid = reopen()["project_id"]
+        owner = ProjectId("eload.e634a")
+        revision() = send("project.describe",Dict("project_id"=>pid))["revision"]
+        commit() = inspector_demand(send,pid,owner.value,
+            [Dict("path"=>"terminal.base.active","value"=>"150000")])
+        history(tx,op) = send("semantic.commit",Dict("project_id"=>pid,"base_revision"=>revision(),
+            "transaction_id"=>tx,"operation"=>op,"semantic_ids"=>String[],
+            "points"=>Any[],"attributes"=>Dict{String,Any}()))
+        model(doc) = only(P.canonical_asset(doc,owner).realizations)
+        function snapshot()
+            @test send("project.save",Dict("project_id"=>pid,"base_revision"=>revision()))["saved"]
+            open_project(path).value.project
+        end
+        original = open_project(path).value.project
+        before = model(original)
+        @test before.provenance.id == ProjectId("source.terminal")
+        @test P.conductor_demand(original,owner,"Base") == parse_exact_decimal.(("160000","110000"))
+        previous = revision()
+        reply = commit()
+        @test reply["status"] == "accepted"
+        @test reply["drawing_revision"] == revision()
+        changed = revision()
+        @test previous != changed
+        edited = snapshot()
+        after = model(edited)
+        @test P.conductor_demand(edited,owner,"Base") == parse_exact_decimal.(("150000","110000"))
+        @test P.conductor_demand(edited,owner,"Peak") == parse_exact_decimal.(("160000","110000"))
+        @test after.provenance == before.provenance
+        @test edited.metadata.provenance == original.metadata.provenance
+        other(r) = [p for p in r.parameters if string(p.path) != "base.active"]
+        @test other(after) == other(before)
+        active = only(p for p in after.parameters if string(p.path) == "base.active")
+        @test occursin(r"^action\.drafting\.h[0-9a-f]{64}\.input$",active.provenance.id.value)
+        source = ProvenanceSource(active.provenance.id,
+            "User-entered conductor demand",LicenceIdentity("LicenseRef-User","Rights defined by the project owner"))
+        @test active.provenance == active.value.provenance == source
+        repeated = commit()
+        @test repeated["status"] == "accepted"
+        @test repeated["revision"] == reply["revision"]
+        @test repeated["drawing_revision"] == changed
+        @test revision() == changed
+        @test model(snapshot()) == after
+        history("undo-demand","edit.undo")
+        @test model(snapshot()) == before
+        history("redo-demand","edit.redo")
+        @test model(snapshot()) == after
+        send("project.close",Dict("project_id"=>pid))
+        pid = reopen()["project_id"]
+        @test model(snapshot()) == after
+        @test read(joinpath(root,notice)) == read(joinpath(reference,notice))
+    end
 end
 
 @testset "Fixed terminal matrices and phase supply" begin

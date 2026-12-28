@@ -307,14 +307,17 @@ function _terminal_inspector_plan(session,action,owner,edits)
                     reactive = number
                 end
             end
-            return p.plan_conductor_demand(project,action,owner,uppercasefirst(scope),active,reactive,_AUTHORING_PROVENANCE)
+            return p.plan_conductor_demand(project,action,owner,uppercasefirst(scope),active,reactive,
+                _feeder_input(action,"conductor demand"))
         end
     elseif length(pairs)==1
         path,value = only(pairs)
         if path=="terminal.closed" && kind===:link && value in ("closed","open")
-            return p.terminal_setting(project,action,owner,"state",value,_AUTHORING_PROVENANCE)
+            return p.terminal_setting(project,action,owner,"state",value,
+                _feeder_input(action,"terminal contact state"))
         elseif path=="terminal.secondary.ratio" && kind===:regulator
-            return p.terminal_setting(project,action,owner,"secondary.ratio",p.parse_exact_decimal(value),_AUTHORING_PROVENANCE)
+            return p.terminal_setting(project,action,owner,"secondary.ratio",p.parse_exact_decimal(value),
+                _feeder_input(action,"regulator tap"))
         end
     end
     _feeder_error("Choose a supported setting for this device and scenario.")

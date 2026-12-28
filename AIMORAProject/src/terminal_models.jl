@@ -55,7 +55,7 @@ function terminal_setting(project,action,owner,field,value,source)
     end
     inputs[index] = AssetProperty(path,value,source)
     replacement = StudyRealization(model.id,model.model,model.representation,model.fidelity,
-        model.availability,model.qualification,inputs,collect(model.derived_parameters),collect(model.validity),source)
+        model.availability,model.qualification,inputs,collect(model.derived_parameters),collect(model.validity),model.provenance)
     command = _semantic_sld_command(action,1,"setting",ReplaceStudyRealizationPatch(owner,replacement))
     return _semantic_sld_plan(project,[command];physical_topology_changed=kind === :link)
 end

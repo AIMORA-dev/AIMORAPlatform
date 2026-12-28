@@ -113,6 +113,7 @@ function _reconnect_leg!(commands,project,action,owner,inputs,pair,source)
     add("attach",AddGraphElementPatch(next_port))
     add("connect",ConnectGraphPatch(next_link))
     for (i,value) in zip(indices,pair)
+        inputs[i].value == value && continue
         inputs[i] = AssetProperty(inputs[i].path,value,source)
     end
     for label in _leg_labels(project,owner)
@@ -145,7 +146,7 @@ function plan_conductor_demand(project::CanonicalProject,action::ProjectId,owner
         inputs[i] = AssetProperty(path,PhysicalValue(ScalarQuantity(value,UnitId(unit),OrientationScalar),source),source)
     end
     replacement = StudyRealization(model.id,model.model,model.representation,model.fidelity,
-        model.availability,model.qualification,inputs,collect(model.derived_parameters),collect(model.validity),source)
+        model.availability,model.qualification,inputs,collect(model.derived_parameters),collect(model.validity),model.provenance)
     push!(commands,_semantic_sld_command(action,length(commands)+1,"demand",
         ReplaceStudyRealizationPatch(owner,replacement)))
     return _semantic_sld_plan(project,commands;physical_topology_changed=changed)

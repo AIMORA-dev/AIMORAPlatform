@@ -235,6 +235,11 @@ function _switchable_links(project)
     return links
 end
 
+# The action identifies the user transaction. The model retains its original source.
+_feeder_input(action, description) = AIMORAProject.ProvenanceSource(
+    AIMORAProject.ProjectId(action.value * ".input"), "User-entered $description",
+    _project_owner_licence())
+
 function _switch_link(session,action,request)
     p = AIMORAProject
     session.inline_updates && length(request["semantic_ids"])==1 && isempty(request["points"]) ||
@@ -254,7 +259,8 @@ function _switch_link(session,action,request)
     if !isnothing(record)
         push!(commands,p._semantic_sld_command(action,1,"invalidate",p.RemoveStudyRealizationPatch(owner,record.id)))
     end
-    property = p.AssetProperty(p.FieldPath("flow.closed"),attrs["closed"],_AUTHORING_PROVENANCE)
+    property = p.AssetProperty(p.FieldPath("flow.closed"),attrs["closed"],
+        _feeder_input(action,"cable contact state"))
     push!(commands,p._semantic_sld_command(action,length(commands)+1,"switch",p.SetAssetCommonPropertyPatch(owner,property)))
     return p._semantic_sld_plan(project,commands;physical_topology_changed=false)
 end
@@ -276,7 +282,8 @@ function _feeder_demand_edit(session,action,request)
             _feeder_error("Supply one leg demand in W and var and both conductors when reconnecting.")
         end
         return p.plan_conductor_demand(session.revision.project,action,owner,text("scenario"),
-            p.parse_exact_decimal(text("p_w")),p.parse_exact_decimal(text("q_var")),_AUTHORING_PROVENANCE;
+            p.parse_exact_decimal(text("p_w")),p.parse_exact_decimal(text("q_var")),
+            _feeder_input(action,isnothing(connection) ? "conductor demand" : "conductor settings");
             connection)
     end
     reviewed = Set(keys(attrs)) == Set(("scenario","p_kw","q_kvar","baseline","reviewed"))
@@ -290,7 +297,7 @@ function _feeder_demand_edit(session,action,request)
             throw(ServiceError("REVISION_CONFLICT","Review the changed load calculation again."))
     end
     return p.plan_balanced_demand(session.revision.project,action,owner,scenario,
-        active,reactive,_AUTHORING_PROVENANCE)
+        active,reactive,_feeder_input(action,"balanced demand"))
 end
 
 function _feeder_result(case,result)

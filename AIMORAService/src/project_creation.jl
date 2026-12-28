@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+_project_owner_licence() = AIMORAProject.LicenceIdentity("LicenseRef-User", "Rights defined by the project owner")
+
 _new_drawing_project_id(identity::UUID) = AIMORAProject.ProjectId("project.p" * replace(string(identity), "-" => ""))
 
 # Git can check out the single-line example with either LF or CRLF at EOF.
@@ -25,7 +27,7 @@ function _create_drawing_project!(state::ServiceState, parameters::AbstractDict)
     length(state.projects) < state.configuration.limits.max_pending_requests || throw(ServiceError(
         "RESOURCE_TOO_LARGE", "Too many project references are open."))
     identity = uuid4()
-    licence = AIMORAProject.LicenceIdentity("LicenseRef-User", "Rights defined by the project owner")
+    licence = _project_owner_licence()
     source = AIMORAProject.ProvenanceSource(AIMORAProject.ProjectId("source.new.drawing"),
         "User-created drawing; rights are defined by the project owner.", licence)
     namespace = AIMORAProject.NamespaceId("user.project" * replace(string(identity), "-" => ""))
