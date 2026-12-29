@@ -20,3 +20,27 @@ using AIMORAProject, Test
         @test collect(list) == values
     end
 end
+
+@testset "canonical list uses a single concrete type across lengths with value identity" begin
+    empty_list = CanonicalList(Int[])
+    one_list = CanonicalList([1])
+    long_list = CanonicalList(collect(1:255))
+    @test isconcretetype(typeof(empty_list))
+    @test typeof(empty_list) === CanonicalList{Int}
+    @test typeof(one_list) === CanonicalList{Int}
+    @test typeof(long_list) === CanonicalList{Int}
+
+    a = CanonicalList([ProjectId("bus.A"), ProjectId("bus.B")])
+    b = CanonicalList([ProjectId("bus.A"), ProjectId("bus.B")])
+    c = CanonicalList([ProjectId("bus.A")])
+    @test a === b
+    @test a == b
+    @test isequal(a, b)
+    @test hash(a) == hash(b)
+    @test a != c
+
+    widened = CanonicalList{Any}(Any[1])
+    @test one_list == widened
+    @test isequal(one_list, widened)
+    @test hash(one_list) == hash(widened)
+end

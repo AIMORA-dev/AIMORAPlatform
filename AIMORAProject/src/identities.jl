@@ -19,12 +19,12 @@ _semantic_fail(code::Symbol, message::AbstractString) =
     throw(SemanticValidationError(code, message))
 
 """An insertion-ordered immutable collection used by canonical semantic records."""
-struct CanonicalList{T,D<:Tuple}
-    data::D
+struct CanonicalList{T}
+    data::Tuple
 
     function CanonicalList{T}(items::AbstractVector{<:T}) where {T}
         copied = Tuple(T[item for item in items])
-        return new{T,typeof(copied)}(copied)
+        return new{T}(copied)
     end
 end
 
@@ -32,22 +32,58 @@ CanonicalList(items::AbstractVector{T}) where {T} = CanonicalList{T}(items)
 CanonicalList{T}() where {T} = CanonicalList{T}(T[])
 
 Base.eltype(::Type{<:CanonicalList{T}}) where {T} = T
-Base.length(::CanonicalList{T,D}) where {T,D<:Tuple} = fieldcount(D)
-Base.isempty(items::CanonicalList) = isempty(items.data)
-@noinline Base.getindex(items::CanonicalList{T,D}, index::Int) where {T,D<:Tuple} =
+Base.length(items::CanonicalList) = nfields(getfield(items, :data))
+Base.isempty(items::CanonicalList) = nfields(getfield(items, :data)) == 0
+Base.getindex(items::CanonicalList{T}, index::Int) where {T} =
     getfield(getfield(items, :data), index)::T
 Base.firstindex(::CanonicalList) = 1
 Base.lastindex(items::CanonicalList) = length(items)
 Base.keys(items::CanonicalList) = Base.OneTo(length(items))
 Base.eachindex(items::CanonicalList) = Base.OneTo(length(items))
-Base.iterate(items::CanonicalList, state...) = iterate(items.data, state...)
 Base.iterate(items::CanonicalList) = iterate(items, 1)
-function Base.iterate(items::CanonicalList{T,D}, state::Int) where {T,D<:Tuple}
-    state > fieldcount(D) && return nothing
-    return (items[state]::T, state + 1)::Tuple{T,Int}
+function Base.iterate(items::CanonicalList{T}, state::Int) where {T}
+    data = getfield(items, :data)
+    state > nfields(data) && return nothing
+    return (getfield(data, state)::T, state + 1)::Tuple{T,Int}
 end
-Base.collect(items::CanonicalList{T}) where {T} = T[item for item in items]
-Base.:(==)(left::CanonicalList, right::CanonicalList) = left.data == right.data
+Base.iterate(items::CanonicalList, state::Integer) = iterate(items, Int(state))
+function Base.collect(items::CanonicalList{T}) where {T}
+    data = getfield(items, :data)
+    n = nfields(data)
+    out = Vector{T}(undef, n)
+    for index in 1:n
+        @inbounds out[index] = getfield(data, index)::T
+    end
+    return out
+end
+function Base.:(==)(left::CanonicalList{T}, right::CanonicalList{S}) where {T,S}
+    ldata = getfield(left, :data)
+    rdata = getfield(right, :data)
+    n = nfields(ldata)
+    n == nfields(rdata) || return false
+    for index in 1:n
+        (getfield(ldata, index)::T == getfield(rdata, index)::S) || return false
+    end
+    return true
+end
+function Base.isequal(left::CanonicalList{T}, right::CanonicalList{S}) where {T,S}
+    ldata = getfield(left, :data)
+    rdata = getfield(right, :data)
+    n = nfields(ldata)
+    n == nfields(rdata) || return false
+    for index in 1:n
+        isequal(getfield(ldata, index)::T, getfield(rdata, index)::S) || return false
+    end
+    return true
+end
+function Base.hash(items::CanonicalList{T}, h::UInt) where {T}
+    h = hash(:CanonicalList, h)
+    data = getfield(items, :data)
+    for index in 1:nfields(data)
+        h = hash(getfield(data, index)::T, h)
+    end
+    return h
+end
 
 const _PROJECT_ID_SEGMENT = r"^[A-Za-z][A-Za-z0-9_-]*$"
 const _NAMESPACE_ID = r"^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*$"
