@@ -74,7 +74,11 @@ function _update_package_tree_hash!(ctx::SHA.SHA2_256_CTX, label::AbstractString
     _update_file_hash!(ctx, "Project.toml", joinpath(root, "Project.toml"))
     _update_file_hash!(ctx, "Manifest.toml", joinpath(root, "Manifest.toml"))
     rel_files = String[]
-    for subdir in ("src", "ext", "bin", "schema", "assets", "data", "templates", "catalog")
+    for subdir in (
+        "src", "ext", "bin", "schema", "schemas", "generated",
+        "assets", "data", "templates", "catalog", "catalogs",
+        "equipment", "grammar", "metadata", "profiles", "symbols",
+    )
         dir_path = joinpath(root, subdir)
         isdir(dir_path) || continue
         for (walk_root, subdirs, names) in walkdir(dir_path)
@@ -238,15 +242,16 @@ function main(args::Vector{String} = copy(ARGS))
     lock_file = stamp_file * ".lock"
     return mkpidlock(lock_file; stale_age = 900.0) do
         return _with_lock_heartbeat(lock_file) do
-            # Re-check after acquiring the lock so concurrent launches reuse a just-completed build.
-            if !parsed.force && _cache_is_valid(stamp_file, fingerprint)
+            # Recompute effective digest under lock so any mutation while waiting is observed.
+            effective_fp = _compute_environment_fingerprint(project_file)
+            if !parsed.force && _cache_is_valid(stamp_file, effective_fp)
                 elapsed_ms = round(Int, (time_ns() - t0_ns) / 1.0e6)
-                println(stdout, "AIMORA_SERVICE_PROVISION_READY\tcached_after_wait\t", fingerprint, "\t", elapsed_ms)
+                println(stdout, "AIMORA_SERVICE_PROVISION_READY\tcached_after_wait\t", effective_fp, "\t", elapsed_ms)
                 flush(stdout)
                 return 0
             end
 
-            println(stdout, "AIMORA_SERVICE_PROVISION_START\t", fingerprint)
+            println(stdout, "AIMORA_SERVICE_PROVISION_START\t", effective_fp)
             flush(stdout)
 
             if !haskey(ENV, "JULIA_NUM_PRECOMPILE_TASKS")
@@ -257,7 +262,16 @@ function main(args::Vector{String} = copy(ARGS))
                 pkg_mod = Base.require(Base.PkgId(PKG_STDLIB_UUID, "Pkg"))
                 Base.invokelatest(pkg_mod.precompile; strict = true, io = stderr)
                 Base.require(Base.PkgId(SERVICE_PKG_UUID, SERVICE_PKG_NAME))
-                _write_stamp_atomically(stamp_file, fingerprint)
+                post_fp = _compute_environment_fingerprint(project_file)
+                if post_fp != effective_fp
+                    # Inputs mutated during precompilation: rebuild once for the new effective digest.
+                    effective_fp = post_fp
+                    Base.invokelatest(pkg_mod.precompile; strict = true, io = stderr)
+                    Base.require(Base.PkgId(SERVICE_PKG_UUID, SERVICE_PKG_NAME))
+                    final_fp = _compute_environment_fingerprint(project_file)
+                    final_fp == effective_fp || error("environment inputs mutated repeatedly during provisioning")
+                end
+                _write_stamp_atomically(stamp_file, effective_fp)
             catch err
                 println(stderr, "AIMORA_SERVICE_PROVISION_ERROR\tPRECOMPILE_FAILED\t", typeof(err))
                 showerror(stderr, err, catch_backtrace())
@@ -266,7 +280,7 @@ function main(args::Vector{String} = copy(ARGS))
                 return 1
             end
             elapsed_ms = round(Int, (time_ns() - t0_ns) / 1.0e6)
-            println(stdout, "AIMORA_SERVICE_PROVISION_READY\tbuilt\t", fingerprint, "\t", elapsed_ms)
+            println(stdout, "AIMORA_SERVICE_PROVISION_READY\tbuilt\t", effective_fp, "\t", elapsed_ms)
             flush(stdout)
             return 0
         end

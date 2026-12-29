@@ -118,4 +118,41 @@ using Test
             end
         end
     end
+
+    # 6. Local dependency equipment/models.toml and equipment/system.toml changes invalidate fingerprint
+    mktempdir() do tmp_root
+        dep_dir = joinpath(tmp_root, "FakeDep")
+        proj_dir = joinpath(tmp_root, "FakeApp")
+        mkpath(joinpath(dep_dir, "src"))
+        mkpath(joinpath(dep_dir, "equipment"))
+        mkpath(joinpath(proj_dir, "src"))
+        write(joinpath(dep_dir, "Project.toml"), "name = \"FakeDep\"\nuuid = \"11111111-1111-1111-1111-111111111111\"\n")
+        write(joinpath(dep_dir, "src", "FakeDep.jl"), "module FakeDep end\n")
+        write(joinpath(dep_dir, "equipment", "models.toml"), "version = 1\n")
+        write(joinpath(dep_dir, "equipment", "system.toml"), "freq_hz = 50.0\n")
+        write(
+            joinpath(proj_dir, "Project.toml"),
+            "name = \"FakeApp\"\nuuid = \"22222222-2222-2222-2222-222222222222\"\n\n[deps]\nFakeDep = \"11111111-1111-1111-1111-111111111111\"\n\n[sources]\nFakeDep = {path = \"../FakeDep\"}\n",
+        )
+        write(joinpath(proj_dir, "src", "FakeApp.jl"), "module FakeApp end\n")
+
+        depot_eq = joinpath(tmp_root, "depot")
+        env_eq = merge(copy(ENV), Dict("JULIA_DEPOT_PATH" => depot_eq))
+        function check_fp()
+            out = IOBuffer()
+            p = run(pipeline(
+                ignorestatus(setenv(`$julia_exe --startup-file=no --project=$proj_dir $provision_script --check-only`, env_eq));
+                stdout = out,
+            ))
+            @test p.exitcode == 3
+            return split(strip(String(take!(out))), '\t')[2]
+        end
+        fp_base = check_fp()
+        write(joinpath(dep_dir, "equipment", "models.toml"), "version = 2\n")
+        fp_models = check_fp()
+        @test fp_models != fp_base
+        write(joinpath(dep_dir, "equipment", "system.toml"), "freq_hz = 60.0\n")
+        fp_system = check_fp()
+        @test fp_system != fp_models
+    end
 end
