@@ -5,6 +5,14 @@
 
 AIMORA uses one project model to describe equipment, connections and study scenarios. The packages here handle the work around a calculation, from importing a project to reviewing the report.
 
+## Follow a project through the platform
+
+1. Inspect the equipment and connections in the [project example](AIMORAProject/examples/transactional_project.jl).
+2. Follow the [YAML round trip](AIMORAProject/examples/project_authoring.jl) to see how the example checks that reading a saved project preserves its data.
+3. Open a [worked engineering report](https://github.com/AIMORA-dev/AIMORAResources/tree/main/examples/reporting/complete_report) to see how a study is presented.
+
+For the calculation itself, see the [study workflow](https://aimora-dev.github.io/AIMORAResources/professional-workflow/) and [available studies](https://aimora-dev.github.io/AIMORAResources/generated/availability/).
+
 ## From input to report
 
 ```mermaid
