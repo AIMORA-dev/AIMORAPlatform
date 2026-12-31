@@ -146,4 +146,4 @@ PDF compilation is tested only when a locked Tectonic toolchain is available. Po
 
 ## Licence
 
-AIMORA-authored content in this repository is distributed under the PolyForm Noncommercial License 1.0.0. Commercial use requires a separate written agreement with Ahmed Elkholy. Contact AIMORA at https://aimora-access.ahmed-elkholy.workers.dev/contact. Third-party assets retain their own terms.
+AIMORA-authored content in this repository is distributed under the PolyForm Noncommercial License 1.0.0. Commercial use requires a separate written agreement with Ahmed Elkholy. Contact AIMORA at https://aimora-access.ahmelkholy.workers.dev/contact. Third-party assets retain their own terms.
