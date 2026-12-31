@@ -67,6 +67,18 @@ function phasor_study_schemas()
         ("equipment_sizing_thermal", [ThermalField], [AverageValue],
             [SchemaField("standard_family", SchemaString; required = true, description = "IEC 60287/60949 cable sizing or IEEE C57.91 transformer thermal")],
             SchemaField[]),
+        ("renewable_microgrid_compliance", [DynamicPhasorDAE], [AverageValue],
+            [SchemaField("standard_family", SchemaString; required = true, description = "PV/BESS plant, microgrid transition, or IEEE 1547-2018 screening")],
+            SchemaField[]),
+        ("unit_commitment_reconfig", [EconomicOptimization], [AverageValue],
+            [SchemaField("study_mode", SchemaString; required = true, description = "Unit commitment/ED, feeder reconfiguration, or contingency restoration")],
+            SchemaField[]),
+        ("motor_starting_pq", [DynamicPhasorDAE], [AverageValue],
+            [SchemaField("study_mode", SchemaString; required = true, description = "Motor starting, switchgear duty/TRV, or IEEE 1159/IEC 61000 PQ")],
+            SchemaField[]),
+        ("grounding_planning", [StaticPhasor], [AverageValue],
+            [SchemaField("study_mode", SchemaString; required = true, description = "IEEE 80 grounding, capacitor/DER placement, or multi-year expansion")],
+            SchemaField[]),
     )
 
     schemas = StudyRequestSchema[]

@@ -1,9 +1,9 @@
 @testset "canonical Phasor study schemas and result contracts" begin
     schemas = phasor_study_schemas()
     contracts = phasor_result_contracts()
-    @test length(schemas) == 12
+    @test length(schemas) == 16
     @test length(contracts) == 7
-    @test length(Set(s.identity.uuid for s in schemas)) == 12
+    @test length(Set(s.identity.uuid for s in schemas)) == 16
     @test length(Set(c.identity.uuid for c in contracts)) == 7
     @test isempty(intersect(Set(s.identity.uuid for s in schemas), Set(c.identity.uuid for c in contracts)))
 

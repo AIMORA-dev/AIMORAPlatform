@@ -11,6 +11,10 @@ const PHASOR_REPORT_FAMILIES = (
     :hybrid_emt_phasor,
     :reliability_probabilistic,
     :equipment_sizing_thermal,
+    :renewable_microgrid_compliance,
+    :unit_commitment_reconfig,
+    :motor_starting_pq,
+    :grounding_planning,
 )
 
 const _PHASOR_REQUIRED_ROLES = [
@@ -33,7 +37,7 @@ end
 """
     register_phasor_providers!(; replace = true)
 
-Register the 12 canonical AIMORA Phasor study report providers (`PHASOR_REPORT_FAMILIES`)
+Register the 16 canonical AIMORA Phasor study report providers (`PHASOR_REPORT_FAMILIES`)
 into `AIMORAReporting` without modifying the default EMT provider set.
 """
 function register_phasor_providers!(; replace::Bool = true)

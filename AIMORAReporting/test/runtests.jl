@@ -195,10 +195,10 @@ end
 end
 
 @testset "canonical Phasor report providers and deterministic bundles" begin
-    @test length(PHASOR_REPORT_FAMILIES) == 12
+    @test length(PHASOR_REPORT_FAMILIES) == 16
     @test !(:power_flow in PHASOR_REPORT_FAMILIES)
     registered = register_phasor_providers!()
-    @test length(registered) == 12
+    @test length(registered) == 16
     for fam in PHASOR_REPORT_FAMILIES
         @test fam in available_providers()
         @test "provenance" in phasor_required_section_roles(fam)
