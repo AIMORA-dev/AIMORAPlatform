@@ -1,7 +1,7 @@
 name = "AIMORAFormats"
 uuid = "55f26d86-12d8-41b3-b163-188390d0187e"
 version = "1.0.0"
-authors = ["Ahmed Elkholy <ahmed_elkholy@f-eng.tanta.edu.eg>"]
+authors = ["Ahmed Elkholy"]
 license = "PolyForm-Noncommercial-1.0.0"
 
 [deps]

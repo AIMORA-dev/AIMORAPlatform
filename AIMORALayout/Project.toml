@@ -1,7 +1,7 @@
 name = "AIMORALayout"
 uuid = "6f047e7d-bf2a-40ac-a20c-c55cfda68ba0"
 version = "0.1.0"
-authors = ["Ahmed Elkholy <ahmed_elkholy@f-eng.tanta.edu.eg>"]
+authors = ["Ahmed Elkholy"]
 license = "PolyForm-Noncommercial-1.0.0"
 
 [compat]

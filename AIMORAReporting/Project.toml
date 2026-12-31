@@ -1,7 +1,7 @@
 name = "AIMORAReporting"
 uuid = "79e9649d-112a-4870-83df-912117092548"
 version = "0.2.0"
-authors = ["Ahmed Elkholy <ahmed_elkholy@f-eng.tanta.edu.eg>"]
+authors = ["Ahmed Elkholy"]
 license = "PolyForm-Noncommercial-1.0.0"
 
 [deps]
