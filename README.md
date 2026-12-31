@@ -1,6 +1,41 @@
-# AIMORAPlatform
+# AIMORA platform components
 
-AIMORAPlatform is the consolidated public repository for AIMORA’s project model, formats, diagram layout, service protocol, visual semantics, reporting semantics, and symbol library. Each package retains its existing public identity, version, tests, API, and licence boundary while connected platform changes can be published as one coherent repository revision.
+[![Platform CI](https://github.com/AIMORA-dev/AIMORAPlatform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AIMORA-dev/AIMORAPlatform/actions/workflows/ci.yml)
+[Engineering manual](https://aimora-dev.github.io/AIMORAResources/) · [Package graph](package-graph.toml) · [Licenses](licensing.toml)
+
+AIMORA uses one project model to describe equipment, connections and study scenarios. The packages here handle the work around a calculation, from importing a project to reviewing the report.
+
+## From input to report
+
+```mermaid
+flowchart LR
+    A[Equipment data] --> B[Project model]
+    C[Network files] --> D[Format checks] --> B
+    B --> E[Study request]
+    E --> F[Engine and available solver]
+    F --> G[Results with units]
+    G --> H[Engineering report]
+    B --> I[Diagram data]
+```
+
+The diagram shows responsibilities across the platform. The [engine](https://github.com/AIMORA-dev/AIMORA.jl) handles study execution. Individual packages have different levels of implementation.
+
+| Component | Scope and entry point |
+| --- | --- |
+| [Project](AIMORAProject/) | Equipment identities, connections, scenario changes and validation. Start with [project authoring](AIMORAProject/examples/project_authoring.jl). |
+| [Formats](AIMORAFormats/) | Read structured engineering files and identify invalid fields. |
+| [Reporting](AIMORAReporting/) | Bind results to tables, figures and review records. See a [worked report](https://github.com/AIMORA-dev/AIMORAResources/tree/main/examples/reporting/complete_report). |
+| [Layout](AIMORALayout/) | Reserved interface for placing equipment and routing diagram connections. |
+| [Service](AIMORAService/) | Reserved interface for communication with external clients. |
+| [Visuals](AIMORAVisuals/) | Reserved interface for presentation and export. |
+| [Symbols](AIMORASymbols/) | Symbol metadata, profile definitions and artwork permissions. |
+
+## Development
+
+Run `julia test/runtests.jl` from this directory to check repository structure. Use each package’s `Pkg.test()` for local behavior and `julia AIMORASymbols/tests/runtests.jl` for the symbol library.
+
+<details>
+<summary>Package identifiers and migration history</summary>
 
 | Path | Package or library | Stable identity |
 | --- | --- | --- |
@@ -12,8 +47,8 @@ AIMORAPlatform is the consolidated public repository for AIMORA’s project mode
 | `AIMORAReporting` | `AIMORAReporting` | `79e9649d-112a-4870-83df-912117092548` |
 | `AIMORASymbols` | `aimora-public-symbols` | content library `0.1.0`; no Julia package UUID |
 
-Run `julia test/runtests.jl` for the repository contract. Run each Julia package’s normal `Pkg.test()` command for package-local behavior; the symbol library retains `julia AIMORASymbols/tests/runtests.jl`.
+[Migration history](history-map.toml) records the source revisions from before consolidation. Individual packages retain their identifiers and license terms.
 
-Platform integration commits retain each exact source revision as a parent, so original commits, authors, dates, and messages remain reachable without rewritten SHAs. `history-map.toml` records the current migration boundary.
+</details>
 
-See `licensing.toml` before redistributing any path. The repository root does not override a package or content licence.
+[Licensing by path](licensing.toml) · [Release notes](CHANGELOG.md) · [Citation](CITATION.cff)

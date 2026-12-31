@@ -1,6 +1,6 @@
 # AIMORAFormats
 
-`AIMORAFormats` is the public Julia owner for restricted YAML, canonical JSON, TOML, CSV/JSONL, migrations, source maps, diagnostics, and admitted import adapters. It contains no solver construction.
+Read engineering input files and locate data errors before preparing a simulation. The [source](src/) and [tests](test/) cover restricted YAML, canonical JSON and supported import paths. Consult the restrictions below before exporting a project.
 
 The current public surface admits bounded UTF-8 source documents, exact byte/line/column spans, deterministic diagnostics, solver-independent located format values, typed operation results, and an inert restricted-YAML parser and deterministic emitter. `parse_restricted_yaml` accepts block and flow mappings and sequences, quoted and plain strings, exact finite JSON-style numbers, lowercase booleans and null, and comments. It rejects duplicate keys, implicit legacy booleans, implicit dates, ambiguous or nonfinite numbers, tags, anchors, aliases, merge keys, directives, document markers, block scalars, tab indentation, invalid Unicode escapes, and configured resource-limit violations with source-located diagnostics.
 

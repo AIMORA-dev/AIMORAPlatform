@@ -1,6 +1,6 @@
 # AIMORAReporting
 
-`AIMORAReporting` is the canonical Julia owner for semantic engineering reports, immutable typed-result binding, report QA, deterministic rendering, document control, review, approval, publication freeze, correction, and supersession.
+Turn a study result into an engineering report while retaining its units, assumptions and revision. Start with the [worked example](https://github.com/AIMORA-dev/AIMORAResources/tree/main/examples/reporting/complete_report) or inspect the [quality checks](src/qa.jl).
 
 The package implements the public reporting boundary described by `REQ-REPORTING-001` and the reporting-facing portions of `REQ-VISUALS-001`, `REQ-REPORT-TEX-001`, `REQ-REPORT-PUBLICATION-001`, `REQ-REPORT-STUDY-PROVIDER-001`, and `REQ-REPORT-TEMPLATES-001`.
 

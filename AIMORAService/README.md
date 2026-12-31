@@ -1,6 +1,6 @@
 # AIMORAService
 
-`AIMORAService` is the minimal public owner reserved for the versioned process/API boundary used by Studio, VS Code, notebooks, and remote clients. It will transport public canonical commands and typed results without duplicating engineering semantics or exposing private solver internals.
+This package reserves the interface between engineering operations and client applications. The [public module](src/AIMORAService.jl) currently provides a namespace. See [AIMORA Studio](https://github.com/AIMORA-dev/AIMORAStudio) for the versioned message envelope.
 
 ## Licence
 

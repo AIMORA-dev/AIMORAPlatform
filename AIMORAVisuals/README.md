@@ -1,6 +1,6 @@
 # AIMORAVisuals
 
-`AIMORAVisuals` is the minimal public owner reserved for backend-neutral table, plot, diagram-overlay, theme, units, accessibility, export, provenance, and visual-QA contracts. It owns presentation semantics, not study equations or solver arrays.
+This package reserves the interface for plots, tables and diagram overlays. The [public module](src/AIMORAVisuals.jl) currently provides a namespace. For existing report figures, see [AIMORAReporting](../AIMORAReporting/src/visuals.jl).
 
 ## Licence
 

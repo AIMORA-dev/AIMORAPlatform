@@ -1,6 +1,6 @@
 # AIMORASymbols
 
-`AIMORASymbols` is the minimal public owner reserved for SVG symbol artwork, semantic ports, diagram profiles, mappings, licences, and provenance. The initial AIMORA profile is intentionally empty: no IEC-, ANSI-, manufacturer-, or standards-derived artwork is claimed without a documented source and redistribution right.
+Use the [metadata](metadata/) and [profiles](profiles/) to check how symbols and their connection points are described. The initial profile contains no approved standards or manufacturer artwork. Every new symbol needs a documented source and redistribution rights.
 
 ## Licence
 

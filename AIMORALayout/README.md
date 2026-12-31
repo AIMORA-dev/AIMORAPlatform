@@ -1,6 +1,6 @@
 # AIMORALayout
 
-`AIMORALayout` is the minimal public owner reserved for deterministic graph projection, placement, hierarchy, orthogonal routing, overlap removal, and incremental view layout. Layout will own presentation only and will never alter physical-model semantics or hashes.
+This package reserves the interface for projecting network connectivity onto a diagram. Equipment placement, connection routing and overlap removal are design goals. The [public module](src/AIMORALayout.jl) currently provides the namespace. The [project model](../AIMORAProject/) holds topology.
 
 ## Licence
 
