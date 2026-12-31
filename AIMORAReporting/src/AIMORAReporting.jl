@@ -11,6 +11,7 @@ include("types.jl")
 include("canonical.jl")
 include("visuals.jl")
 include("providers.jl")
+include("phasor_providers.jl")
 include("qa.jl")
 include("templates.jl")
 include("renderers.jl")
@@ -48,6 +49,10 @@ export REPORT_SCHEMA_VERSION,
        available_providers,
        required_section_roles,
        build_report,
+       PHASOR_REPORT_FAMILIES,
+       register_phasor_providers!,
+       phasor_required_section_roles,
+       build_phasor_report,
        qa_report,
        ispassing,
        load_template,
