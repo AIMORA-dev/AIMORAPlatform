@@ -79,6 +79,9 @@ function phasor_study_schemas()
         ("grounding_planning", [StaticPhasor], [AverageValue],
             [SchemaField("study_mode", SchemaString; required = true, description = "IEEE 80 grounding, capacitor/DER placement, or multi-year expansion")],
             SchemaField[]),
+        ("resilience_asset_twin", [ReliabilityAsset], [AverageValue],
+            [SchemaField("study_mode", SchemaString; required = true, description = "Extreme event resilience, IEC 60599/Weibull asset health, or digital twin RLS")],
+            SchemaField[]),
     )
 
     schemas = StudyRequestSchema[]
@@ -99,8 +102,8 @@ end
     phasor_result_contracts() -> Vector{ResultContract}
 
 Return canonical versioned `ResultContract` declarations for reusable AIMORA Phasor
-outputs (`FaultDutyResult`, `ProtectionClearingResult`, `HarmonicResult`,
-`EconomicScheduleResult`, `ReliabilityResult`, `ThermalStateResult`, and `PowerFlowResult`).
+outputs, including explicit safety and decision-integrity fields for arc-flash
+unresolved clearing, contingency base-dispatch validity, and bare-soil grounding.
 """
 function phasor_result_contracts()
     prov = _phasor_schema_provenance()
@@ -121,6 +124,13 @@ function phasor_result_contracts()
             SchemaField("min_overall_margin_s", SchemaDecimal; required = true),
             SchemaField("source_fault_duty_hash", SchemaString; required = true),
         ]),
+        ("arc_flash_result", [
+            SchemaField("status", SchemaString; required = true),
+            SchemaField("all_clearing_resolved", SchemaBoolean; required = true),
+            SchemaField("unresolved_clearing_buses", SchemaString; required = true),
+            SchemaField("two_second_cap_applied_any", SchemaBoolean; required = true),
+            SchemaField("source_protection_hash", SchemaString; required = true),
+        ]),
         ("harmonic_result", [
             SchemaField("max_thd_pct", SchemaDecimal; required = true),
             SchemaField("ieee519_compliant", SchemaBoolean; required = true),
@@ -128,6 +138,13 @@ function phasor_result_contracts()
         ("economic_schedule_result", [
             SchemaField("objective_cost", SchemaDecimal; required = true),
             SchemaField("primal_feasible", SchemaBoolean; required = true),
+        ]),
+        ("contingency_security_result", [
+            SchemaField("status", SchemaString; required = true),
+            SchemaField("base_dispatch_valid", SchemaBoolean; required = true),
+            SchemaField("all_secure", SchemaBoolean; required = true),
+            SchemaField("n_violated", SchemaInteger; required = true),
+            SchemaField("n_islanded", SchemaInteger; required = true),
         ]),
         ("reliability_result", [
             SchemaField("saifi", SchemaDecimal; required = true),
@@ -140,6 +157,13 @@ function phasor_result_contracts()
             SchemaField("peak_hot_spot_c", SchemaDecimal; required = true),
             SchemaField("equivalent_aging_factor_feqa", SchemaDecimal; required = true),
             SchemaField("loss_of_life_pct", SchemaDecimal; required = true),
+        ]),
+        ("grounding_grid_result", [
+            SchemaField("status", SchemaString; required = true),
+            SchemaField("overall_safe", SchemaBoolean; required = true),
+            SchemaField("bare_soil_mode", SchemaBoolean; required = true),
+            SchemaField("effective_contact_rho_ohm_m", SchemaDecimal; required = true),
+            SchemaField("two_layer_screening_only", SchemaBoolean; required = true),
         ]),
     )
     return ResultContract[
