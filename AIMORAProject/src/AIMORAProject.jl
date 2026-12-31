@@ -691,7 +691,10 @@ export AssetTable,
 
 export ProjectImportApplication,
     ProjectImportResult,
-    ProjectLoadResult
+    ProjectLoadResult,
+    phasor_study_schemas,
+    phasor_result_contracts,
+    phasor_study_schema_by_name
 
 include("identities.jl")
 include("quantities.jl")
@@ -727,6 +730,7 @@ include("event_scenario_validation.jl")
 include("orchestration_validation.jl")
 include("semantic_hashes.jl")
 include("study_readiness.jl")
+include("phasor_study_catalog.jl")
 include("dependency_analysis.jl")
 include("layered_validation.jl")
 include("transactions.jl")

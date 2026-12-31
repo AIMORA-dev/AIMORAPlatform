@@ -193,3 +193,47 @@ end
         @test length(template_hash(template)) == 64
     end
 end
+
+@testset "canonical Phasor report providers and deterministic bundles" begin
+    @test length(PHASOR_REPORT_FAMILIES) == 12
+    @test !(:power_flow in PHASOR_REPORT_FAMILIES)
+    registered = register_phasor_providers!()
+    @test length(registered) == 12
+    for fam in PHASOR_REPORT_FAMILIES
+        @test fam in available_providers()
+        @test "provenance" in phasor_required_section_roles(fam)
+    end
+    b_sc = sample_binding(; result_id = "res-sc-001", family = :short_circuit)
+    b_pc = sample_binding(; result_id = "res-pc-001", family = :protection_coordination, upstream = [b_sc.payload_hash])
+    rep = build_phasor_report(
+        :short_circuit,
+        sample_metadata(),
+        [b_sc],
+        Dict(
+            "report_id" => "phasor-sc-001",
+            "summary" => "IEC 60909 short-circuit duty summary.",
+            "inputs" => Dict("frequency_hz" => 50.0, "regime" => "max_fault"),
+            "method" => "Sparse IEC 60909-0:2016 analytical implementation.",
+            "tables" => [ReportTable("sc-buses", "Bus Fault Duties", ["bus", "ik_ka"], [["MV", 11.45]]; units = ["", "kA"], source_ids = [b_sc.result_id])],
+            "quality" => Dict("converged" => true),
+            "findings" => ["All switchgear ratings passed."],
+            "limitations" => ["Analytical implementation; independent qualification pending."],
+        ),
+    )
+    @test ispassing(qa_report(rep; required_roles = phasor_required_section_roles(:short_circuit)))
+    comb = build_phasor_report(
+        :combined,
+        sample_metadata(),
+        [b_sc, b_pc],
+        Dict(
+            "report_id" => "phasor-combined-001",
+            "summary" => "Coupled FaultDuty -> ProtectionClearing report.",
+            "tables" => [ReportTable("dag-summary", "Coupled Summary", ["stage", "status"], [["IEC 60909", "pass"], ["TCC", "pass"]]; units = ["", ""], source_ids = [b_sc.result_id, b_pc.result_id])],
+            "findings" => ["Downstream protection clearing bound to upstream short-circuit hash."],
+            "limitations" => ["Independent Core qualification pending."],
+        );
+        dependencies = Dict("res-pc-001" => ["res-sc-001"]),
+    )
+    @test ispassing(qa_report(comb; required_roles = required_section_roles(:combined)))
+end
+
