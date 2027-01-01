@@ -60,3 +60,7 @@ Run `julia test/runtests.jl` from this directory to check repository structure. 
 </details>
 
 [Licensing by path](licensing.toml) · [Release notes](CHANGELOG.md) · [Citation](CITATION.cff)
+
+## Using AI tools
+
+AI tools and agents may help you learn AIMORA, run studies and build noncommercial projects. Commercial use, including commercial AI training, needs written permission. Keep license and attribution notices, and do not use AI to bypass activation or obtain the private solver. See the [AI use policy](https://github.com/AIMORA-dev/.github/blob/main/AI-USE.md).
