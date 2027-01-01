@@ -195,10 +195,10 @@ end
 end
 
 @testset "canonical Phasor report providers and deterministic bundles" begin
-    @test length(PHASOR_REPORT_FAMILIES) == 16
+    @test length(PHASOR_REPORT_FAMILIES) == 17
     @test !(:power_flow in PHASOR_REPORT_FAMILIES)
     registered = register_phasor_providers!()
-    @test length(registered) == 16
+    @test length(registered) == 17
     for fam in PHASOR_REPORT_FAMILIES
         @test fam in available_providers()
         @test "provenance" in phasor_required_section_roles(fam)
@@ -221,6 +221,60 @@ end
         ),
     )
     @test ispassing(qa_report(rep; required_roles = phasor_required_section_roles(:short_circuit)))
+
+    # Unresolved arc-flash clearing report preservation (must pass QA and explicitly surface UNRESOLVED_NO_CLEARING)
+    b_af = sample_binding(; result_id = "res-af-unres", family = :arc_flash_screening)
+    mock_af = (
+        status = :unresolved_clearing,
+        converged = false,
+        all_within_domain = true,
+        all_clearing_resolved = false,
+        worst_incident_energy_cal_cm2 = Inf,
+        worst_bus_id = "MCC_UNPROT",
+        source_fault_duty_hash = b_sc.payload_hash,
+        source_protection_hash = b_pc.payload_hash,
+        non_certification_notice = "Analytical engineering screening output only.",
+        warnings = ["Bus MCC_UNPROT: UNRESOLVED CLEARING — device did not pick up I_arc_min."],
+        diagnostics = Dict{String,Any}("all_clearing_resolved" => false, "unresolved_clearing_buses" => ["MCC_UNPROT"]),
+        bus_results = [
+            (
+                bus_id = "MCC_UNPROT", method_used = :ieee_1584_2018,
+                clearing_resolved = false, nominal_arc_cleared = true, min_arc_cleared = false,
+                clearing_time_nom_s = 0.05, clearing_time_min_arc_s = Inf, governing_clearing_time_s = Inf,
+                incident_energy_cal_cm2 = Inf, arc_flash_boundary_mm = Inf,
+                governing_scenario = :unresolved_clearing_min_arc, advisory_energy_band = :unresolved_no_clearing,
+                two_second_cap_applied = false,
+            ),
+        ],
+    )
+    af_payload = arc_flash_report_payload(mock_af; source_ids = [b_af.result_id])
+    af_rep = build_phasor_report(:arc_flash_screening, sample_metadata(), [b_af], af_payload)
+    @test ispassing(qa_report(af_rep; required_roles = phasor_required_section_roles(:arc_flash_screening)))
+    af_md = render_markdown(af_rep)
+    af_json = render_json(af_rep)
+    @test occursin("UNRESOLVED PROTECTION CLEARING", af_md)
+    @test occursin("UNRESOLVED_NO_CLEARING", af_md)
+    @test occursin("NO_PICKUP", af_md)
+    @test occursin("unresolved_clearing", af_json)
+    @test occursin("MCC_UNPROT", af_json)
+
+    # Invalid contingency base dispatch report preservation
+    b_ct = sample_binding(; result_id = "res-ct-invalid", family = :opf_security_hosting)
+    mock_ct = (
+        status = :invalid_base_dispatch_infeasible,
+        converged = false,
+        n_contingencies = 3,
+        n_secure = 0,
+        n_violated = 3,
+        n_islanded = 0,
+        all_secure = false,
+        events = Any[],
+        diagnostics = Dict{String,Any}("base_dispatch_valid" => false, "base_dispatch_source" => "dc_opf_failed"),
+    )
+    ct_rep = build_phasor_report(:opf_security_hosting, sample_metadata(), [b_ct], contingency_security_report_payload(mock_ct; source_ids = [b_ct.result_id]))
+    @test ispassing(qa_report(ct_rep; required_roles = phasor_required_section_roles(:opf_security_hosting)))
+    @test occursin("INVALID BASE DISPATCH", render_markdown(ct_rep))
+
     comb = build_phasor_report(
         :combined,
         sample_metadata(),
